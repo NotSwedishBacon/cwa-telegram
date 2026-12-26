@@ -1,0 +1,48 @@
+services:
+  cwa-telegram-ingest:
+    image: ${CWA_INGEST_IMAGE:-ghcr.io/notswedishbacon/cwa-telegram-ingest:latest}
+    # Uncomment `build: .` (and optionally set CWA_INGEST_IMAGE=cwa-telegram-ingest:local)
+    # if you prefer building the image directly on your NAS/host instead of pulling from GHCR:
+    # build: .
+    container_name: cwa-telegram-ingest
+    restart: unless-stopped
+    # Run directly with the same UID/GID as your Calibre-Web Automated container
+    # (On Synology DSM, the primary admin/user is typically PUID=1026, PGID=100).
+    user: "${PUID:-1026}:${PGID:-100}"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=${TZ:-UTC}
+      - UMASK=${UMASK:-002}
+      - RUST_LOG=${RUST_LOG:-cwa_telegram_ingest=info,teloxide=warn}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}
+      - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:?Set ALLOWED_USER_IDS in .env}
+      - REJECT_UNAUTHORIZED=${REJECT_UNAUTHORIZED:-false}
+      - TELEGRAM_API_URL=${TELEGRAM_API_URL:-}
+      - ALLOWED_EXTENSIONS=${ALLOWED_EXTENSIONS:-epub}
+      - MAX_FILE_MB=${MAX_FILE_MB:-20}
+      - STAGING_DIR=${STAGING_DIR:-/data/staging}
+      - INGEST_DIR=${INGEST_DIR:-/data/cwa-book-ingest}
+      - CALIBRE_LIBRARY_DIR=${CALIBRE_LIBRARY_DIR:-}
+      - WATCH_POLL_SECS=${WATCH_POLL_SECS:-5}
+      - WATCH_TIMEOUT_SECS=${WATCH_TIMEOUT_SECS:-300}
+      - WATCH_STATE_FILE=${WATCH_STATE_FILE:-}
+    volumes:
+      # IMPORTANT: Mount the common parent directory once so STAGING_DIR and INGEST_DIR
+      # share the exact same filesystem mount inside the container (enabling O(1) atomic
+      # rename(2) without Linux EXDEV cross-mount errors).
+      # Example host layout under /volume1/books:
+      #   /volume1/books/staging          -> /data/staging
+      #   /volume1/books/cwa-book-ingest  -> /data/cwa-book-ingest (mounted in CWA as /cwa-book-ingest)
+      - ${HOST_BOOKS_ROOT:-/volume1/books}:/data
+
+      # Optional: read-only mount of your Calibre library folder so pickup confirmations
+      # can note the newly created Author/Title folder (never opens or touches metadata.db).
+      # Set CALIBRE_LIBRARY_DIR=/calibre-library in .env when enabling this mount:
+      # - ${HOST_CALIBRE_LIBRARY:-/volume1/books/calibre-library}:/calibre-library:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
