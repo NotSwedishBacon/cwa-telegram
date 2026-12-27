@@ -8,7 +8,7 @@ Send an ebook to your Telegram bot from an authorized account: the bot downloads
 
 ## Features
 
-- **Tiny Footprint:** Pure-Rust dependencies (`tokio`, `teloxide` + `rustls`, `zip` + `zlib-rs`, `roxmltree`) compiled into a single static `musl` binary inside a minimal Alpine runtime image (~15 MB image, <10 MB idle RAM). No inbound ports or webhooks needed.
+- **Tiny Footprint:** Pure-Rust dependencies (`tokio`, `teloxide` + `rustls`, `zip` + `zlib-rs`, `roxmltree`) compiled into a single static `musl` binary inside a minimal Alpine runtime image (~22 MB image, <10 MB idle RAM) with a built-in `--healthcheck` Docker probe. No inbound ports or webhooks needed.
 - **Strict User Allowlist:** Only numeric Telegram user IDs listed in `ALLOWED_USER_IDS` can run commands or upload files. Unknown senders are silently ignored by default.
 - **Atomic Ingest Safety:**
   - Streams uploads into `STAGING_DIR/.part-*.tmp` with hard byte-cap enforcement and `fsync`.
@@ -119,7 +119,7 @@ To keep `cwa-telegram-ingest` updated automatically on Synology DSM:
   - Immediate reply: `Queued: *Dune* by Frank Herbert`
   - Follow-up edit when CWA ingests it: `✅ Picked up by CWA` (plus `📚 Appeared in library: Frank Herbert/Dune (42)` if `CALIBRE_LIBRARY_DIR` is mounted).
   - Timeout warning if CWA hasn't picked it up: `⚠️ Still in ingest after 5m — check CWA logs`.
-- **`/status`:** Displays bot uptime, `STAGING_DIR`/`INGEST_DIR` writable & same-mount health, and currently watched files.
+- **`/status`:** Displays bot uptime, `STAGING_DIR`/`INGEST_DIR` writable & same-mount health, optional `CALIBRE_LIBRARY_DIR` readability, and currently watched files.
 - **`/help`:** Displays allowed extensions and maximum upload size.
 
 ---
@@ -130,6 +130,7 @@ To keep `cwa-telegram-ingest` updated automatically on Synology DSM:
 | --- | :---: | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | **Yes** | — | Bot token from `@BotFather` (fallback: `TELOXIDE_TOKEN`). Never logged. |
 | `ALLOWED_USER_IDS` | **Yes** | — | Comma-separated numeric Telegram `i64` user IDs (e.g. `12345678,87654321`). |
+| `TELEGRAM_API_URL` | No | *(official API)* | Optional custom `http://` or `https://` Telegram Bot API base URL (e.g. local Bot API server for >20 MB files). |
 | `CWA_INGEST_IMAGE` | No | `ghcr.io/notswedishbacon/cwa-telegram-ingest:latest` | Image pulled by `docker-compose.yml` (pin `:v0.1.0` or override for forks). |
 | `ALLOWED_EXTENSIONS` | No | `epub` | Comma-separated formats (e.g. `epub,kepub,mobi,azw3,pdf,cbz,cbr`). |
 | `MAX_FILE_MB` | No | `20` | Max upload size in MiB (standard cloud Telegram Bot API limit is `20`). |
@@ -138,10 +139,11 @@ To keep `cwa-telegram-ingest` updated automatically on Synology DSM:
 | `CALIBRE_LIBRARY_DIR` | No | *(unset)* | Optional read-only Calibre library path for folder appearance confirmation. |
 | `WATCH_POLL_SECS` | No | `5` | Poll interval (seconds) checking whether CWA picked up queued files. |
 | `WATCH_TIMEOUT_SECS` | No | `300` | Timeout (seconds) before sending a stuck-in-ingest notice. |
-| `WATCH_STATE_FILE` | No | `${STAGING_DIR}/.cwa-watch-state.json` | Crash/restart persistence file for active watches (`none` to disable). |
+| `WATCH_STATE_FILE` | No | `${STAGING_DIR}/.cwa-watch-state.json` | Crash/restart persistence file for active watches (`none` to disable; must not reside inside `INGEST_DIR`). |
 | `REJECT_UNAUTHORIZED` | No | `false` | Reply `⛔ Unauthorized.` instead of silently ignoring unknown users. |
 | `PUID` / `PGID` | No | `1026` / `100` (Compose) | Effective UID/GID (used by Compose `user:` or dropped at startup if UID 0). |
 | `UMASK` | No | `002` | Octal process umask applied at startup (`002` or `022`). |
+| `TZ` | No | `UTC` | IANA timezone for local container log timestamps (e.g. `Europe/Stockholm`). |
 | `RUST_LOG` | No | `cwa_telegram_ingest=info,teloxide=warn` | `tracing` log filter. |
 
 ---

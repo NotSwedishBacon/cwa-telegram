@@ -2,22 +2,26 @@
 name = "cwa-telegram-ingest"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.96"
 description = "Lightweight Telegram bot for atomic ebook ingestion into Calibre-Web Automated (CWA)"
 license = "MIT"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures = "0.3"
 libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-teloxide = { version = "0.17", default-features = false, features = ["rustls", "ctrlc_handler", "macros"] }
+teloxide = { version = "0.17", default-features = false, features = ["rustls", "macros"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
+zeroize = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]

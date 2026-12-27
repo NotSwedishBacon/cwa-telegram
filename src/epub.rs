@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{Read, Seek};
 use std::path::{Component, Path};
 
 use roxmltree::{Document, Node, ParsingOptions};
 use thiserror::Error;
+use tracing::warn;
 use zip::ZipArchive;
 
 /// Maximum uncompressed bytes permitted for `META-INF/container.xml` (256 KiB).
@@ -41,6 +41,9 @@ pub enum EpubError {
     #[error("OPF package `{0}` not found in EPUB archive")]
     MissingOpfPackage(String),
 
+    #[error("disallowed DTD entity declaration in `{entry}`")]
+    DisallowedXmlEntity { entry: String },
+
     #[error("malformed XML in `{entry}`: {source}")]
     Xml {
         entry: String,
@@ -66,27 +69,13 @@ impl EpubMetadata {
     }
 }
 
-/// Asynchronously inspect an `.epub` file on disk using `spawn_blocking`.
-pub async fn inspect_epub_file(path: &Path) -> Result<EpubMetadata, EpubError> {
-    let owned_path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || inspect_epub_path_sync(&owned_path))
-        .await
-        .map_err(|join_err| {
-            EpubError::Io(std::io::Error::other(format!(
-                "EPUB inspection worker failed: {join_err}"
-            )))
-        })?
-}
-
-/// Synchronously inspect an `.epub` file path read-only.
-pub fn inspect_epub_path_sync(path: &Path) -> Result<EpubMetadata, EpubError> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    inspect_epub_reader(reader)
-}
-
 /// Inspect an EPUB from any `Read + Seek` source with strict zip-bomb and XML-bomb guards.
-pub fn inspect_epub_reader<R: Read + Seek>(reader: R) -> Result<EpubMetadata, EpubError> {
+///
+/// Structural failures (invalid ZIP, oversized entries, missing `container.xml`/OPF, disallowed
+/// DTD entities, or non-XML OPF payloads) return `Err`. Minor real-world XML syntax quirks inside
+/// an otherwise structurally valid OPF (such as unescaped `&` or HTML entities in `<dc:description>`)
+/// log a warning and return `Ok(None)` so Calibre/CWA's recovering parser can still ingest the book.
+pub fn inspect_epub_reader<R: Read + Seek>(reader: R) -> Result<Option<EpubMetadata>, EpubError> {
     inspect_epub_reader_with_limits(reader, MAX_CONTAINER_XML_BYTES, MAX_OPF_XML_BYTES)
 }
 
@@ -94,7 +83,7 @@ fn inspect_epub_reader_with_limits<R: Read + Seek>(
     reader: R,
     max_container_bytes: u64,
     max_opf_bytes: u64,
-) -> Result<EpubMetadata, EpubError> {
+) -> Result<Option<EpubMetadata>, EpubError> {
     let mut archive = ZipArchive::new(reader)?;
     if archive.len() > MAX_ZIP_ENTRIES {
         return Err(EpubError::TooManyEntries {
@@ -116,13 +105,29 @@ fn inspect_epub_reader_with_limits<R: Read + Seek>(
     let opf_xml = match read_zip_entry_bounded(&mut archive, &opf_rel_path, max_opf_bytes, false)? {
         Some(xml) => xml,
         None => {
-            let decoded = percent_decode_basic(&opf_rel_path);
+            let decoded = sanitize_internal_zip_path(&percent_decode_basic(&opf_rel_path))?;
             read_zip_entry_bounded(&mut archive, &decoded, max_opf_bytes, true)?
                 .ok_or_else(|| EpubError::MissingOpfPackage(opf_rel_path.clone()))?
         }
     };
 
-    parse_opf_metadata(&opf_xml, &opf_rel_path)
+    match parse_opf_metadata(&opf_xml, &opf_rel_path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(EpubError::Xml { entry, source }) if looks_like_xml_document(&opf_xml) => {
+            warn!(
+                opf_entry = %entry,
+                error = %source,
+                "OPF metadata XML has syntax issues (e.g. unescaped entity); allowing CWA recovering parser to ingest with filename fallback"
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn looks_like_xml_document(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    trimmed.starts_with('<') && !trimmed.contains('\0')
 }
 
 fn read_zip_entry_bounded<R: Read + Seek>(
@@ -136,11 +141,8 @@ fn read_zip_entry_bounded<R: Read + Seek>(
         None if case_insensitive_fallback => {
             let mut found = None;
             for i in 0..archive.len() {
-                if let Ok(file) = archive.by_index_raw(i) {
-                    if file
-                        .name()
-                        .is_ok_and(|n| n.eq_ignore_ascii_case(target_name))
-                    {
+                if let Some(Ok(name)) = archive.name_for_index(i) {
+                    if name.eq_ignore_ascii_case(target_name) {
                         found = Some(i);
                         break;
                     }
@@ -338,7 +340,8 @@ fn extract_identifiers(
     unique_id_ref: Option<&str>,
     refinements: &HashMap<(String, String), String>,
 ) -> (Option<String>, Option<String>) {
-    let mut found_isbn: Option<String> = None;
+    let mut hinted_or_valid_isbn: Option<String> = None;
+    let mut fallback_isbn: Option<String> = None;
     let mut unique_identifier: Option<String> = None;
     let mut first_identifier: Option<String> = None;
 
@@ -365,19 +368,24 @@ fn extract_identifiers(
             }
         }
 
-        if found_isbn.is_none() {
+        if hinted_or_valid_isbn.is_none() {
             let hinted_isbn = scheme.as_deref().is_some_and(|s| s.contains("isbn"))
                 || elem_id.is_some_and(|id| id.to_ascii_lowercase().contains("isbn"))
                 || id_type
                     .as_deref()
                     .is_some_and(|t| t == "15" || t.contains("isbn"));
 
-            if let Some(isbn) = try_extract_isbn(&raw_val, hinted_isbn) {
-                found_isbn = Some(isbn);
+            if let Some((isbn, high_confidence)) = try_extract_isbn(&raw_val, hinted_isbn) {
+                if high_confidence {
+                    hinted_or_valid_isbn = Some(isbn);
+                } else if fallback_isbn.is_none() {
+                    fallback_isbn = Some(isbn);
+                }
             }
         }
     }
 
+    let found_isbn = hinted_or_valid_isbn.or(fallback_isbn);
     let primary_identifier = found_isbn
         .clone()
         .or(unique_identifier)
@@ -386,7 +394,7 @@ fn extract_identifiers(
     (found_isbn, primary_identifier)
 }
 
-fn try_extract_isbn(raw: &str, hinted_isbn: bool) -> Option<String> {
+fn try_extract_isbn(raw: &str, hinted_isbn: bool) -> Option<(String, bool)> {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
 
@@ -406,12 +414,19 @@ fn try_extract_isbn(raw: &str, hinted_isbn: bool) -> Option<String> {
         .filter(|c| !matches!(c, '-' | ' '))
         .collect();
 
-    if is_plausible_isbn13(&compact) || is_plausible_isbn10(&compact) {
-        return Some(compact.to_ascii_uppercase());
+    if is_plausible_isbn13(&compact) {
+        let high_conf =
+            hinted_isbn || stripped_prefix.is_some() || has_valid_isbn13_checksum(&compact);
+        return Some((compact.to_ascii_uppercase(), high_conf));
+    }
+    if is_plausible_isbn10(&compact) {
+        let high_conf =
+            hinted_isbn || stripped_prefix.is_some() || has_valid_isbn10_checksum(&compact);
+        return Some((compact.to_ascii_uppercase(), high_conf));
     }
 
     if (hinted_isbn || stripped_prefix.is_some()) && !candidate.is_empty() {
-        return Some(candidate.to_string());
+        return Some((candidate.to_string(), true));
     }
 
     None
@@ -423,6 +438,25 @@ fn is_plausible_isbn13(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_digit())
 }
 
+fn has_valid_isbn13_checksum(s: &str) -> bool {
+    if !is_plausible_isbn13(s) {
+        return false;
+    }
+    let sum: u32 = s
+        .bytes()
+        .enumerate()
+        .map(|(i, b)| {
+            let d = u32::from(b - b'0');
+            if i % 2 == 0 {
+                d
+            } else {
+                d * 3
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
 fn is_plausible_isbn10(s: &str) -> bool {
     if s.len() != 10 {
         return false;
@@ -430,6 +464,25 @@ fn is_plausible_isbn10(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes[..9].iter().all(|b| b.is_ascii_digit())
         && (bytes[9].is_ascii_digit() || bytes[9] == b'X' || bytes[9] == b'x')
+}
+
+fn has_valid_isbn10_checksum(s: &str) -> bool {
+    if !is_plausible_isbn10(s) {
+        return false;
+    }
+    let sum: u32 = s
+        .bytes()
+        .enumerate()
+        .map(|(i, b)| {
+            let val = if b == b'X' || b == b'x' {
+                10
+            } else {
+                u32::from(b - b'0')
+            };
+            val * (10 - i as u32)
+        })
+        .sum();
+    sum.is_multiple_of(11)
 }
 
 fn is_dc_tag(node: Node<'_, '_>, local_name: &str) -> bool {
@@ -471,7 +524,18 @@ fn push_unique(vec: &mut Vec<String>, item: String) {
     }
 }
 
+fn contains_entity_declaration(xml: &str) -> bool {
+    xml.as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"<!entity"))
+}
+
 fn parse_xml_safe<'a>(xml: &'a str, entry: &str) -> Result<Document<'a>, EpubError> {
+    if contains_entity_declaration(xml) {
+        return Err(EpubError::DisallowedXmlEntity {
+            entry: entry.to_string(),
+        });
+    }
     Document::parse_with_options(
         xml,
         ParsingOptions {
@@ -557,6 +621,7 @@ mod tests {
     <dc:creator opf:role="aut">Frank Herbert</dc:creator>
     <dc:creator opf:role="bkp">calibre (7.0.0)</dc:creator>
     <dc:identifier id="BookId" opf:scheme="UUID">urn:uuid:12345678-1234-1234-1234-123456789abc</dc:identifier>
+    <dc:identifier>1234567890</dc:identifier>
     <dc:identifier opf:scheme="ISBN">978-0-441-17271-9</dc:identifier>
   </metadata>
 </package>"#;
@@ -566,7 +631,9 @@ mod tests {
             ("OEBPS/content.opf", opf),
         ]);
 
-        let meta = inspect_epub_reader(Cursor::new(bytes)).expect("EPUB 2 should parse");
+        let meta = inspect_epub_reader(Cursor::new(bytes))
+            .expect("EPUB 2 should parse")
+            .expect("metadata should be extracted");
         assert_eq!(meta.title.as_deref(), Some("Dune"));
         assert_eq!(meta.authors, vec!["Frank Herbert"]);
         assert_eq!(meta.isbn.as_deref(), Some("9780441172719"));
@@ -600,7 +667,9 @@ mod tests {
             ("EPUB/package doc.opf", opf),
         ]);
 
-        let meta = inspect_epub_reader(Cursor::new(bytes)).expect("EPUB 3 should parse");
+        let meta = inspect_epub_reader(Cursor::new(bytes))
+            .expect("EPUB 3 should parse")
+            .expect("metadata should be extracted");
         assert_eq!(meta.title.as_deref(), Some("Good Omens"));
         assert_eq!(
             meta.author_display().as_deref(),
@@ -610,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_path_traversal_in_container_xml() {
+    fn rejects_path_traversal_in_container_xml_including_percent_encoded() {
         let container = r#"<container version="1.0">
             <rootfiles><rootfile full-path="../../etc/passwd" media-type="application/oebps-package+xml"/></rootfiles>
         </container>"#;
@@ -618,10 +687,70 @@ mod tests {
             parse_container_rootfile_path(container),
             Err(EpubError::InvalidRootfilePath)
         ));
+
+        let encoded_container = br#"<container version="1.0">
+            <rootfiles><rootfile full-path="%2e%2e/secret.opf" media-type="application/oebps-package+xml"/></rootfiles>
+        </container>"#;
+        let bytes = build_test_epub(&[("META-INF/container.xml", encoded_container)]);
+        assert!(matches!(
+            inspect_epub_reader(Cursor::new(bytes)),
+            Err(EpubError::InvalidRootfilePath)
+        ));
     }
 
     #[test]
-    fn guards_against_oversized_zip_entries() {
+    fn rejects_xml_entity_expansion_declarations() {
+        let container = br#"<container version="1.0">
+          <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+        </container>"#;
+        let bomb_opf = br#"<?xml version="1.0"?>
+<!DOCTYPE package [
+  <!ENTITY a "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">
+]>
+<package><metadata><dc:title>&a;&a;&a;</dc:title></metadata></package>"#;
+
+        let bytes = build_test_epub(&[
+            ("META-INF/container.xml", container),
+            ("content.opf", bomb_opf),
+        ]);
+        let err = inspect_epub_reader(Cursor::new(bytes))
+            .expect_err("DTD ENTITY declarations must be rejected");
+        assert!(matches!(err, EpubError::DisallowedXmlEntity { .. }));
+    }
+
+    #[test]
+    fn degrades_gracefully_on_messy_opf_xml_but_rejects_non_xml_garbage() {
+        let container = br#"<container version="1.0">
+          <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+        </container>"#;
+        let messy_opf = br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Tom & Jerry</dc:title>
+    <dc:description>Classic cartoon &mdash; uncut.</dc:description>
+  </metadata>
+</package>"#;
+
+        let messy_bytes = build_test_epub(&[
+            ("META-INF/container.xml", container),
+            ("content.opf", messy_opf),
+        ]);
+        let meta = inspect_epub_reader(Cursor::new(messy_bytes))
+            .expect("messy XML OPF should fall back cleanly instead of failing ingest");
+        assert!(meta.is_none());
+
+        let garbage_bytes = build_test_epub(&[
+            ("META-INF/container.xml", container),
+            ("content.opf", b"\x00\x01NOT_XML_BINARY_GARBAGE"),
+        ]);
+        assert!(matches!(
+            inspect_epub_reader(Cursor::new(garbage_bytes)),
+            Err(EpubError::Xml { .. })
+        ));
+    }
+
+    #[test]
+    fn guards_against_oversized_and_forged_header_zip_entries() {
         let container = br#"<container version="1.0">
           <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
         </container>"#;
@@ -632,8 +761,35 @@ mod tests {
             ("content.opf", &huge_opf),
         ]);
 
-        let err = inspect_epub_reader_with_limits(Cursor::new(bytes), 1024, 512)
+        // Guard 1: declared uncompressed size exceeds limit.
+        let err = inspect_epub_reader_with_limits(Cursor::new(bytes.clone()), 1024, 512)
             .expect_err("should reject oversized OPF entry");
         assert!(matches!(err, EpubError::EntryTooLarge { .. }));
+
+        // Guard 2: forge uncompressed size in both local and central headers down to 10 bytes.
+        let mut forged = bytes;
+        let real_len = (huge_opf.len() as u32).to_le_bytes();
+        let fake_len = 10u32.to_le_bytes();
+        let mut patched = 0usize;
+        for i in 0..forged.len().saturating_sub(4) {
+            if forged[i..i + 4] == real_len {
+                forged[i..i + 4].copy_from_slice(&fake_len);
+                patched += 1;
+            }
+        }
+        assert!(
+            patched >= 2,
+            "expected to forge both local and central ZIP size headers"
+        );
+
+        let err2 = inspect_epub_reader_with_limits(Cursor::new(forged), 1024, 512)
+            .expect_err("forged-header zip bomb must be rejected");
+        assert!(
+            matches!(
+                err2,
+                EpubError::EntryTooLarge { .. } | EpubError::Io(_) | EpubError::Zip(_)
+            ),
+            "unexpected error for forged zip header: {err2:?}"
+        );
     }
 }

@@ -8,7 +8,7 @@ FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.6.1 AS xx
 # =============================================================================
 # Stage 1: Cross-compile static pure-Rust musl binary natively on $BUILDPLATFORM
 # =============================================================================
-FROM --platform=$BUILDPLATFORM rust:1-alpine AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100-alpine AS builder
 
 COPY --from=xx / /
 RUN apk add --no-cache clang lld musl-dev gcc file
@@ -55,5 +55,8 @@ ENV STAGING_DIR=/data/staging \
 
 # Overridden cleanly by `user: "${PUID}:${PGID}"` in docker-compose.yml on Synology NAS
 USER 1000:1000
+
+HEALTHCHECK --interval=60s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["/usr/local/bin/cwa-telegram-ingest", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/cwa-telegram-ingest"]

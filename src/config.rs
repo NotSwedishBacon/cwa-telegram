@@ -1,20 +1,54 @@
 use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use thiserror::Error;
 use url::Url;
+use zeroize::Zeroize;
 
-const DEFAULT_STAGING_DIR: &str = "/data/staging";
-const DEFAULT_INGEST_DIR: &str = "/data/ingest";
+pub const DEFAULT_STAGING_DIR: &str = "/data/staging";
+pub const DEFAULT_INGEST_DIR: &str = "/data/ingest";
 const DEFAULT_ALLOWED_EXTENSIONS: &str = "epub";
 const DEFAULT_MAX_FILE_MB: u64 = 20;
 const DEFAULT_WATCH_POLL_SECS: u64 = 5;
 const DEFAULT_WATCH_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_UMASK: u32 = 0o002;
 const DEFAULT_STATE_FILENAME: &str = ".cwa-watch-state.json";
+
+/// Wrapper for sensitive tokens that prevents accidental logging via `Debug`/`Display`
+/// and zeroizes its backing buffer on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
@@ -27,7 +61,7 @@ pub enum ConfigError {
 
 #[derive(Clone)]
 pub struct Config {
-    pub bot_token: String,
+    pub bot_token: SecretString,
     pub telegram_api_url: Option<Url>,
     pub allowed_user_ids: HashSet<i64>,
     pub reject_unauthorized: bool,
@@ -48,7 +82,7 @@ pub struct Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
-            .field("bot_token", &"[REDACTED]")
+            .field("bot_token", &self.bot_token)
             .field("telegram_api_url", &self.telegram_api_url)
             .field("allowed_user_ids_count", &self.allowed_user_ids.len())
             .field("reject_unauthorized", &self.reject_unauthorized)
@@ -82,13 +116,23 @@ impl Config {
             .or_else(|| get_var("TELOXIDE_TOKEN"))
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
+            .map(SecretString::new)
             .ok_or(ConfigError::MissingVar("TELEGRAM_BOT_TOKEN"))?;
 
         let telegram_api_url = match get_non_empty(&mut get_var, "TELEGRAM_API_URL") {
-            Some(raw) => Some(Url::parse(&raw).map_err(|e| ConfigError::InvalidValue {
-                var: "TELEGRAM_API_URL",
-                reason: format!("invalid URL: {e}"),
-            })?),
+            Some(raw) => {
+                let parsed = Url::parse(&raw).map_err(|e| ConfigError::InvalidValue {
+                    var: "TELEGRAM_API_URL",
+                    reason: format!("invalid URL: {e}"),
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(ConfigError::InvalidValue {
+                        var: "TELEGRAM_API_URL",
+                        reason: "must be an http:// or https:// URL with a valid host".to_string(),
+                    });
+                }
+                Some(parsed)
+            }
             None => None,
         };
 
@@ -125,7 +169,7 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_INGEST_DIR));
 
-        if staging_dir == ingest_dir {
+        if normalize_lexical_path(&staging_dir) == normalize_lexical_path(&ingest_dir) {
             return Err(ConfigError::InvalidValue {
                 var: "STAGING_DIR",
                 reason: "STAGING_DIR and INGEST_DIR must not be the exact same directory"
@@ -144,7 +188,16 @@ impl Config {
                 {
                     None
                 } else {
-                    Some(PathBuf::from(trimmed))
+                    let candidate = PathBuf::from(trimmed);
+                    if path_is_within(&candidate, &ingest_dir) {
+                        return Err(ConfigError::InvalidValue {
+                            var: "WATCH_STATE_FILE",
+                            reason:
+                                "must not be located inside INGEST_DIR (would trigger CWA inotify watcher)"
+                                    .to_string(),
+                        });
+                    }
+                    Some(candidate)
                 }
             }
             None => Some(staging_dir.join(DEFAULT_STATE_FILENAME)),
@@ -336,6 +389,30 @@ pub fn parse_umask(raw: &str) -> Result<u32, ConfigError> {
     Ok(mask)
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut comps: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match comps.last() {
+                Some(Component::Normal(_)) => {
+                    comps.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => comps.push(comp),
+            },
+            other => comps.push(other),
+        }
+    }
+    comps.into_iter().collect()
+}
+
+fn path_is_within(child: &Path, parent: &Path) -> bool {
+    let norm_child = normalize_lexical_path(child);
+    let norm_parent = normalize_lexical_path(parent);
+    norm_child.starts_with(&norm_parent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +458,10 @@ mod tests {
         let debug_str = format!("{cfg:?}");
         assert!(!debug_str.contains(secret), "bot token leaked in Debug!");
         assert!(debug_str.contains("[REDACTED]"));
+
+        assert_eq!(format!("{}", cfg.bot_token), "[REDACTED]");
+        assert_eq!(format!("{:?}", cfg.bot_token), "[REDACTED]");
+        assert_eq!(cfg.bot_token.expose(), secret);
     }
 
     #[test]
@@ -388,6 +469,7 @@ mod tests {
         let cfg = Config::from_lookup(make_lookup(&[
             ("TELOXIDE_TOKEN", "tok"),
             ("ALLOWED_USER_IDS", "42"),
+            ("TELEGRAM_API_URL", "http://telegram-bot-api:8081"),
             (
                 "ALLOWED_EXTENSIONS",
                 " .EPUB, kepub , mobi, azw3, PDF, cbz, cbr ",
@@ -409,6 +491,10 @@ mod tests {
         for ext in ["epub", "kepub", "mobi", "azw3", "pdf", "cbz", "cbr"] {
             assert!(cfg.is_extension_allowed(ext), "missing {ext}");
         }
+        assert_eq!(
+            cfg.telegram_api_url.as_ref().map(Url::as_str),
+            Some("http://telegram-bot-api:8081/")
+        );
         assert_eq!(cfg.max_file_bytes, 50 * 1024 * 1024);
         assert_eq!(cfg.watch_state_file, None);
         assert_eq!(cfg.puid, Some(1026));
@@ -428,10 +514,26 @@ mod tests {
         let same_dir = Config::from_lookup(make_lookup(&[
             ("TELEGRAM_BOT_TOKEN", "tok"),
             ("ALLOWED_USER_IDS", "1"),
-            ("STAGING_DIR", "/data/same"),
-            ("INGEST_DIR", "/data/same"),
+            ("STAGING_DIR", "/data/./same"),
+            ("INGEST_DIR", "/data/same/"),
         ]));
         assert!(same_dir.is_err());
+
+        let bad_api_scheme = Config::from_lookup(make_lookup(&[
+            ("TELEGRAM_BOT_TOKEN", "tok"),
+            ("ALLOWED_USER_IDS", "1"),
+            ("TELEGRAM_API_URL", "file:///etc/passwd"),
+        ]));
+        assert!(bad_api_scheme.is_err());
+
+        let state_in_ingest = Config::from_lookup(make_lookup(&[
+            ("TELEGRAM_BOT_TOKEN", "tok"),
+            ("ALLOWED_USER_IDS", "1"),
+            ("STAGING_DIR", "/data/staging"),
+            ("INGEST_DIR", "/data/ingest"),
+            ("WATCH_STATE_FILE", "/data/ingest/./.watch.json"),
+        ]));
+        assert!(state_in_ingest.is_err());
 
         let zero_mb = Config::from_lookup(make_lookup(&[
             ("TELEGRAM_BOT_TOKEN", "tok"),

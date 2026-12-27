@@ -22,27 +22,8 @@ env:
 
 jobs:
   verify:
-    name: Verify Rust Checks Before Publish
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache Cargo registry, git & target build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-
-      - name: Format, Clippy & Tests
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets --locked -- -D warnings
-          cargo test --all-targets --locked
+    name: Verify Rust Checks & Audit Before Publish
+    uses: ./.github/workflows/ci.yml
 
   build-and-publish:
     name: Build & Push (linux/amd64, linux/arm64)

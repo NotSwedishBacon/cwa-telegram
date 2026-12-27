@@ -191,8 +191,10 @@ dependencies = [
 name = "cwa-telegram-ingest"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "futures",
  "libc",
+ "reqwest",
  "roxmltree",
  "serde",
  "serde_json",
@@ -200,9 +202,11 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "url",
+ "zeroize",
  "zip",
 ]
 
@@ -1890,6 +1894,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

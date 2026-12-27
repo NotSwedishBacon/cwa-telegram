@@ -1,5 +1,7 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -8,8 +10,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, MessageId, ParseMode};
-use tokio::sync::{watch, Mutex};
+use teloxide::{ApiError, RequestError};
+use tokio::sync::{watch, Mutex, Semaphore};
+use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
+
+use crate::config::SecretString;
+
+const NOTIFY_MAX_ATTEMPTS: usize = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 30;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Persistent record for an active watched file inside `INGEST_DIR`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,9 +40,20 @@ pub struct WatchEntry {
     pub queued_at_unix_secs: u64,
     /// Timeout window in seconds for this watch.
     pub timeout_secs: u64,
+    /// Filesystem device ID of the ingested file (prevents confusing a re-uploaded same-name file).
+    #[serde(default)]
+    pub file_dev: Option<u64>,
+    /// Filesystem inode of the ingested file (prevents confusing a re-uploaded same-name file).
+    #[serde(default)]
+    pub file_ino: Option<u64>,
 }
 
 impl WatchEntry {
+    /// Unique identifier for this watch (every queued reply message in a chat has a distinct ID).
+    pub fn watch_key(&self) -> (i64, i32) {
+        (self.chat_id, self.reply_message_id)
+    }
+
     pub fn elapsed_secs(&self) -> u64 {
         now_unix_secs().saturating_sub(self.queued_at_unix_secs)
     }
@@ -59,15 +80,28 @@ pub trait WatchNotifier: Send + Sync + 'static {
 
 pub struct TeloxideNotifier {
     bot: Bot,
-    bot_token_for_redaction: String,
+    bot_token_for_redaction: SecretString,
 }
 
 impl TeloxideNotifier {
-    pub fn new(bot: Bot, bot_token_for_redaction: String) -> Self {
+    pub fn new(bot: Bot, bot_token_for_redaction: SecretString) -> Self {
         Self {
             bot,
             bot_token_for_redaction,
         }
+    }
+}
+
+fn transient_retry_delay(err: &RequestError, attempt: usize) -> Option<Duration> {
+    match err {
+        RequestError::RetryAfter(secs) => Some(
+            secs.duration()
+                .min(Duration::from_secs(MAX_RETRY_AFTER_SECS)),
+        ),
+        RequestError::Network(_) | RequestError::Io(_) => {
+            Some(Duration::from_secs(1u64 << attempt.min(3)))
+        }
+        _ => None,
     }
 }
 
@@ -83,35 +117,75 @@ impl WatchNotifier for TeloxideNotifier {
 
             let chat_id = ChatId(entry.chat_id);
             let msg_id = MessageId(entry.reply_message_id);
+            let secret = self.bot_token_for_redaction.expose();
 
-            let edit_res = self
-                .bot
-                .edit_message_text(chat_id, msg_id, &full_md)
-                .parse_mode(ParseMode::MarkdownV2)
-                .await;
+            // Attempt to edit the original `Queued:` reply in-place with bounded transient retries.
+            let mut last_edit_err: Option<RequestError> = None;
+            for attempt in 0..NOTIFY_MAX_ATTEMPTS {
+                match self
+                    .bot
+                    .edit_message_text(chat_id, msg_id, &full_md)
+                    .parse_mode(ParseMode::MarkdownV2)
+                    .await
+                {
+                    Ok(_) => return,
+                    Err(RequestError::Api(ApiError::MessageNotModified)) => return,
+                    Err(err) => {
+                        if let Some(delay) = transient_retry_delay(&err, attempt) {
+                            if attempt + 1 < NOTIFY_MAX_ATTEMPTS {
+                                let safe_err = redact_error(&err, secret);
+                                debug!(
+                                    filename = %entry.filename,
+                                    attempt = attempt + 1,
+                                    retry_ms = delay.as_millis() as u64,
+                                    error = %safe_err,
+                                    "Transient error editing queued message; retrying"
+                                );
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
+                        }
+                        last_edit_err = Some(err);
+                        break;
+                    }
+                }
+            }
 
-            if let Err(err) = edit_res {
-                let safe_err = redact_secret(&err.to_string(), &self.bot_token_for_redaction);
+            if let Some(err) = last_edit_err {
+                let safe_err = redact_error(&err, secret);
                 debug!(
                     filename = %entry.filename,
                     chat_id = entry.chat_id,
                     error = %safe_err,
                     "Could not edit original queued message; sending follow-up message instead"
                 );
-                if let Err(send_err) = self
+            }
+
+            // Fallback: send a standalone follow-up message with bounded transient retries.
+            for attempt in 0..NOTIFY_MAX_ATTEMPTS {
+                match self
                     .bot
                     .send_message(chat_id, &full_md)
                     .parse_mode(ParseMode::MarkdownV2)
                     .await
                 {
-                    let safe_send_err =
-                        redact_secret(&send_err.to_string(), &self.bot_token_for_redaction);
-                    warn!(
-                        filename = %entry.filename,
-                        chat_id = entry.chat_id,
-                        error = %safe_send_err,
-                        "Failed to deliver watch confirmation message"
-                    );
+                    Ok(_) => return,
+                    Err(send_err) => {
+                        if let Some(delay) = transient_retry_delay(&send_err, attempt) {
+                            if attempt + 1 < NOTIFY_MAX_ATTEMPTS {
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
+                        }
+                        let safe_send_err = redact_error(&send_err, secret);
+                        warn!(
+                            filename = %entry.filename,
+                            chat_id = entry.chat_id,
+                            error = %safe_send_err,
+                            "Failed to deliver watch confirmation message"
+                        );
+                        return;
+                    }
                 }
             }
         })
@@ -124,8 +198,10 @@ pub struct WatcherManager {
     state_file: Option<PathBuf>,
     poll_interval: Duration,
     default_timeout: Duration,
-    active: Mutex<HashMap<String, WatchEntry>>,
+    active: Mutex<HashMap<(i64, i32), WatchEntry>>,
     notifier: Arc<dyn WatchNotifier>,
+    tasks: TaskTracker,
+    library_scan_sem: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -148,6 +224,8 @@ impl WatcherManager {
             default_timeout,
             active: Mutex::new(HashMap::new()),
             notifier,
+            tasks: TaskTracker::new(),
+            library_scan_sem: Arc::new(Semaphore::new(1)),
             shutdown_tx,
             shutdown_rx,
         })
@@ -162,27 +240,27 @@ impl WatcherManager {
         let Some(ref path) = self.state_file else {
             return;
         };
-        if !path.exists() {
-            return;
-        }
 
-        let entries = match tokio::fs::read_to_string(path).await {
-            Ok(raw) => match serde_json::from_str::<Vec<WatchEntry>>(&raw) {
-                Ok(list) => list,
-                Err(e) => {
-                    warn!(
-                        state_file = %path.display(),
-                        error = %e,
-                        "Ignoring unreadable watch state file"
-                    );
-                    return;
-                }
-            },
+        let raw = match tokio::fs::read_to_string(path).await {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
                 warn!(
                     state_file = %path.display(),
                     error = %e,
                     "Failed to read watch state file"
+                );
+                return;
+            }
+        };
+
+        let entries = match serde_json::from_str::<Vec<WatchEntry>>(&raw) {
+            Ok(list) => list,
+            Err(e) => {
+                warn!(
+                    state_file = %path.display(),
+                    error = %e,
+                    "Ignoring unreadable watch state file"
                 );
                 return;
             }
@@ -198,24 +276,32 @@ impl WatcherManager {
             "Restoring active ingest watches from state file"
         );
 
+        {
+            let mut guard = self.active.lock().await;
+            for entry in &entries {
+                guard.insert(entry.watch_key(), entry.clone());
+            }
+        }
+
         for entry in entries {
-            self.register_watch(entry).await;
+            self.spawn_watch_task(entry);
         }
     }
 
     /// Register a newly ingested file and spawn a lightweight async polling task for it.
     pub async fn register_watch(self: &Arc<Self>, entry: WatchEntry) {
-        let filename = entry.filename.clone();
         {
             let mut guard = self.active.lock().await;
-            guard.insert(filename.clone(), entry.clone());
+            guard.insert(entry.watch_key(), entry.clone());
             self.persist_locked(&guard).await;
         }
+        self.spawn_watch_task(entry);
+    }
 
+    fn spawn_watch_task(self: &Arc<Self>, entry: WatchEntry) {
         let mgr = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_rx.clone();
-
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             mgr.run_single_watch(entry, &mut shutdown_rx).await;
         });
     }
@@ -224,13 +310,23 @@ impl WatcherManager {
     pub async fn active_watches(&self) -> Vec<WatchEntry> {
         let guard = self.active.lock().await;
         let mut items: Vec<WatchEntry> = guard.values().cloned().collect();
-        items.sort_by_key(|e| e.queued_at_unix_secs);
+        items.sort_by_key(|e| (e.queued_at_unix_secs, e.reply_message_id));
         items
     }
 
-    /// Signal background watch tasks to stop cleanly and flush remaining state to disk.
+    /// Signal background watch tasks to stop cleanly, drain in-flight notifications, and flush state.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.tasks.close();
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, self.tasks.wait())
+            .await
+            .is_err()
+        {
+            warn!(
+                timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                "Timed out waiting for background watch tasks to drain during shutdown"
+            );
+        }
         let guard = self.active.lock().await;
         self.persist_locked(&guard).await;
         info!(
@@ -257,10 +353,30 @@ impl WatcherManager {
                 return;
             }
 
-            let exists_in_ingest = tokio::fs::try_exists(&target_path).await.unwrap_or(false);
+            let picked_up = match tokio::fs::symlink_metadata(&target_path).await {
+                Ok(meta) => {
+                    if let (Some(expected_dev), Some(expected_ino)) =
+                        (entry.file_dev, entry.file_ino)
+                    {
+                        meta.dev() != expected_dev || meta.ino() != expected_ino
+                    } else {
+                        false
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(err) => {
+                    warn!(
+                        filename = %entry.filename,
+                        path = %target_path.display(),
+                        error = %err,
+                        "Transient error checking INGEST_DIR for watched file; will retry"
+                    );
+                    false
+                }
+            };
 
-            if !exists_in_ingest {
-                let library_match = self.lookup_calibre_library_match(&entry).await;
+            if picked_up {
+                let library_match = self.lookup_calibre_library_match(&entry, shutdown_rx).await;
                 info!(
                     filename = %entry.filename,
                     library_match = ?library_match,
@@ -297,15 +413,17 @@ impl WatcherManager {
     }
 
     async fn finish_and_notify(&self, entry: &WatchEntry, resolution: &WatchResolution) {
-        {
-            let mut guard = self.active.lock().await;
-            guard.remove(&entry.filename);
-            self.persist_locked(&guard).await;
-        }
         self.notifier.notify(entry, resolution).await;
+        let mut guard = self.active.lock().await;
+        guard.remove(&entry.watch_key());
+        self.persist_locked(&guard).await;
     }
 
-    async fn lookup_calibre_library_match(&self, entry: &WatchEntry) -> Option<String> {
+    async fn lookup_calibre_library_match(
+        &self,
+        entry: &WatchEntry,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Option<String> {
         let lib_dir = self.calibre_library_dir.clone()?;
         let search_title = entry.search_title.clone().or_else(|| {
             Path::new(&entry.filename)
@@ -316,42 +434,57 @@ impl WatcherManager {
         let min_mtime =
             UNIX_EPOCH + Duration::from_secs(entry.queued_at_unix_secs.saturating_sub(120));
 
-        // First scan right when file disappears from INGEST_DIR.
-        let lib_dir_first = lib_dir.clone();
-        let title_first = search_title.clone();
-        let author_first = search_author.clone();
-        if let Ok(Some(found)) = tokio::task::spawn_blocking(move || {
-            find_matching_library_folder(
-                &lib_dir_first,
-                &title_first,
-                author_first.as_deref(),
-                min_mtime,
-            )
-        })
-        .await
-        {
-            return Some(found);
+        // CWA moves the file to a temporary conversion directory before `calibredb add` writes
+        // into the library. Scan immediately, then retry with short shutdown-interruptible delays
+        // while serializing scans so batch uploads do not thrash NAS disks.
+        let retry_delays = [
+            Duration::ZERO,
+            self.poll_interval.min(Duration::from_secs(2)),
+            self.poll_interval.min(Duration::from_secs(4)),
+        ];
+
+        for delay in retry_delays {
+            if !delay.is_zero() {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            if *shutdown_rx.borrow() {
+                return None;
+            }
+
+            let Ok(_permit) = self.library_scan_sem.acquire().await else {
+                return None;
+            };
+            let lib_dir_scan = lib_dir.clone();
+            let title_scan = search_title.clone();
+            let author_scan = search_author.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                find_matching_library_folder(
+                    &lib_dir_scan,
+                    &title_scan,
+                    author_scan.as_deref(),
+                    min_mtime,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if found.is_some() {
+                return found;
+            }
         }
 
-        // CWA moves the file to a temp conversion directory just before `calibredb add` writes
-        // to the library; pause briefly once so freshly created folders are caught cleanly.
-        let retry_delay = self.poll_interval.min(Duration::from_secs(2));
-        tokio::time::sleep(retry_delay).await;
-
-        tokio::task::spawn_blocking(move || {
-            find_matching_library_folder(
-                &lib_dir,
-                &search_title,
-                search_author.as_deref(),
-                min_mtime,
-            )
-        })
-        .await
-        .ok()
-        .flatten()
+        None
     }
 
-    async fn persist_locked(&self, map: &HashMap<String, WatchEntry>) {
+    async fn persist_locked(&self, map: &HashMap<(i64, i32), WatchEntry>) {
         let Some(ref path) = self.state_file else {
             return;
         };
@@ -396,6 +529,8 @@ impl WatcherManager {
 }
 
 /// Strictly read-only directory scan of `CALIBRE_LIBRARY_DIR` (`<Author>/<Book Title (ID)>`).
+/// Requires the matched folder's modification time to be at or after `recent_threshold` so stale
+/// pre-existing library folders are never falsely reported as newly ingested.
 /// NEVER opens, stats, or touches `metadata.db` or any hidden/database file.
 pub fn find_matching_library_folder(
     library_dir: &Path,
@@ -410,6 +545,9 @@ pub fn find_matching_library_folder(
     let norm_author = target_author
         .map(normalize_for_match)
         .filter(|s| !s.is_empty());
+    let author_tokens: Option<HashSet<String>> = target_author
+        .map(normalize_tokens)
+        .filter(|set| !set.is_empty());
 
     let author_entries = std::fs::read_dir(library_dir).ok()?;
     let mut best_match: Option<(u8, SystemTime, String)> = None;
@@ -434,7 +572,14 @@ pub fn find_matching_library_folder(
 
         let author_matches = norm_author.as_ref().is_some_and(|na| {
             let folder_a = normalize_for_match(&author_name);
-            !folder_a.is_empty() && (folder_a.contains(na) || na.contains(&folder_a))
+            if !folder_a.is_empty() && (folder_a.contains(na) || na.contains(&folder_a)) {
+                return true;
+            }
+            author_tokens.as_ref().is_some_and(|target_toks| {
+                let folder_toks = normalize_tokens(&author_name);
+                !folder_toks.is_empty()
+                    && (target_toks.is_subset(&folder_toks) || folder_toks.is_subset(target_toks))
+            })
         });
 
         let Ok(book_entries) = std::fs::read_dir(author_entry.path()) else {
@@ -475,13 +620,12 @@ pub fn find_matching_library_folder(
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(UNIX_EPOCH);
-            let is_recent = mtime >= recent_threshold;
-
-            // Score matches so exact + recent + matching-author wins cleanly.
-            let mut score: u8 = if exact_title { 4 } else { 2 };
-            if is_recent {
-                score += 4;
+            if mtime < recent_threshold {
+                continue;
             }
+
+            // Score recent matches so exact title + matching author wins cleanly.
+            let mut score: u8 = if exact_title { 4 } else { 2 };
             if author_matches {
                 score += 2;
             }
@@ -519,6 +663,24 @@ fn normalize_for_match(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
+}
+
+fn normalize_tokens(s: &str) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    let mut current = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                current.push(lower);
+            }
+        } else if !current.is_empty() {
+            tokens.insert(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.insert(current);
+    }
+    tokens
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -615,13 +777,37 @@ pub fn format_duration_compact(total_secs: u64) -> String {
     parts.join(" ")
 }
 
-/// Scrub any accidental appearance of a secret token from an error or log string.
-pub fn redact_secret(text: &str, secret: &str) -> String {
-    if secret.is_empty() || !text.contains(secret) {
-        text.to_string()
-    } else {
-        text.replace(secret, "[REDACTED]")
+/// Scrub any accidental appearance of a secret token (including URL-encoded `:` variants)
+/// from an error or log string without allocating in the common clean case.
+pub fn redact_secret<'a>(text: &'a str, secret: &str) -> Cow<'a, str> {
+    if secret.is_empty() {
+        return Cow::Borrowed(text);
     }
+
+    let mut current: Cow<'a, str> = if text.contains(secret) {
+        Cow::Owned(text.replace(secret, "[REDACTED]"))
+    } else {
+        Cow::Borrowed(text)
+    };
+
+    if secret.contains(':') && (current.contains("%3A") || current.contains("%3a")) {
+        let upper_enc = secret.replace(':', "%3A");
+        if current.contains(&upper_enc) {
+            current = Cow::Owned(current.replace(&upper_enc, "[REDACTED]"));
+        }
+        let lower_enc = secret.replace(':', "%3a");
+        if current.contains(&lower_enc) {
+            current = Cow::Owned(current.replace(&lower_enc, "[REDACTED]"));
+        }
+    }
+
+    current
+}
+
+/// Format an error via `Display` and scrub any accidental appearance of `secret`.
+pub fn redact_error(err: &impl std::fmt::Display, secret: &str) -> String {
+    let raw = err.to_string();
+    redact_secret(&raw, secret).into_owned()
 }
 
 #[cfg(test)]
@@ -630,7 +816,17 @@ mod tests {
     use tempfile::tempdir;
 
     struct RecordingNotifier {
-        events: Arc<Mutex<Vec<(String, WatchResolution)>>>,
+        events: Arc<Mutex<Vec<(i32, String, WatchResolution)>>>,
+        delay: Duration,
+    }
+
+    impl RecordingNotifier {
+        fn new(events: Arc<Mutex<Vec<(i32, String, WatchResolution)>>>) -> Self {
+            Self {
+                events,
+                delay: Duration::ZERO,
+            }
+        }
     }
 
     impl WatchNotifier for RecordingNotifier {
@@ -640,10 +836,15 @@ mod tests {
             resolution: &'a WatchResolution,
         ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
             let events = Arc::clone(&self.events);
+            let msg_id = entry.reply_message_id;
             let fname = entry.filename.clone();
             let res = resolution.clone();
+            let delay = self.delay;
             Box::pin(async move {
-                events.lock().await.push((fname, res));
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                events.lock().await.push((msg_id, fname, res));
             })
         }
     }
@@ -662,11 +863,10 @@ mod tests {
 
         let book_file = ingest.join("Dune.epub");
         std::fs::write(&book_file, b"epub-bytes").unwrap();
+        let meta = std::fs::metadata(&book_file).unwrap();
 
         let events = Arc::new(Mutex::new(Vec::new()));
-        let notifier = Arc::new(RecordingNotifier {
-            events: Arc::clone(&events),
-        });
+        let notifier = Arc::new(RecordingNotifier::new(Arc::clone(&events)));
 
         let mgr = WatcherManager::new(
             ingest.clone(),
@@ -681,11 +881,13 @@ mod tests {
             filename: "Dune.epub".to_string(),
             message_header_md: "Queued: *Dune* by Frank Herbert".to_string(),
             search_title: Some("Dune".to_string()),
-            search_author: Some("Frank Herbert".to_string()),
+            search_author: Some("Herbert, Frank".to_string()),
             chat_id: 100,
             reply_message_id: 1,
             queued_at_unix_secs: now_unix_secs(),
             timeout_secs: 10,
+            file_dev: Some(meta.dev()),
+            file_ino: Some(meta.ino()),
         })
         .await;
 
@@ -707,12 +909,98 @@ mod tests {
         assert_eq!(
             recorded[0],
             (
+                1,
                 "Dune.epub".to_string(),
                 WatchResolution::PickedUp {
                     library_match: Some("Frank Herbert/Dune (42)".to_string())
                 }
             )
         );
+    }
+
+    #[tokio::test]
+    async fn rapid_reupload_of_same_filename_does_not_clobber_active_watches() {
+        let root = tempdir().unwrap();
+        let ingest = root.path().join("ingest");
+        let state_file = root.path().join("staging").join(".watch-state.json");
+        std::fs::create_dir_all(&ingest).unwrap();
+
+        let book_path = ingest.join("Dune.epub");
+        std::fs::write(&book_path, b"first-copy").unwrap();
+        let meta1 = std::fs::metadata(&book_path).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mgr = WatcherManager::new(
+            ingest.clone(),
+            None,
+            Some(state_file.clone()),
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+            Arc::new(RecordingNotifier::new(Arc::clone(&events))),
+        );
+
+        // Register first watch (msg_id = 10)
+        mgr.register_watch(WatchEntry {
+            filename: "Dune.epub".to_string(),
+            message_header_md: "Queued: *Dune*".to_string(),
+            search_title: Some("Dune".to_string()),
+            search_author: None,
+            chat_id: 100,
+            reply_message_id: 10,
+            queued_at_unix_secs: now_unix_secs(),
+            timeout_secs: 10,
+            file_dev: Some(meta1.dev()),
+            file_ino: Some(meta1.ino()),
+        })
+        .await;
+
+        // Stage replacement file BEFORE CWA removes file #1 (guaranteeing a fresh inode rather
+        // than immediate inode reuse by tmpfs/ext4), then rename it into the same filename.
+        let temp_second = root.path().join("second.tmp");
+        std::fs::write(&temp_second, b"second-copy").unwrap();
+        std::fs::remove_file(&book_path).unwrap();
+        std::fs::rename(&temp_second, &book_path).unwrap();
+        let meta2 = std::fs::metadata(&book_path).unwrap();
+        assert_ne!(meta1.ino(), meta2.ino());
+
+        // Register second watch (msg_id = 11) before watch #1 has even polled again.
+        mgr.register_watch(WatchEntry {
+            filename: "Dune.epub".to_string(),
+            message_header_md: "Queued: *Dune*".to_string(),
+            search_title: Some("Dune".to_string()),
+            search_author: None,
+            chat_id: 100,
+            reply_message_id: 11,
+            queued_at_unix_secs: now_unix_secs(),
+            timeout_secs: 10,
+            file_dev: Some(meta2.dev()),
+            file_ino: Some(meta2.ino()),
+        })
+        .await;
+
+        // Watch #1 sees inode changed -> PickedUp; Watch #2 stays active!
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        {
+            let recorded = events.lock().await;
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, 10);
+            assert_eq!(
+                recorded[0].2,
+                WatchResolution::PickedUp {
+                    library_match: None
+                }
+            );
+        }
+        let active = mgr.active_watches().await;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].reply_message_id, 11);
+
+        // Now CWA picks up file #2 -> Watch #2 completes cleanly.
+        std::fs::remove_file(&book_path).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(mgr.active_watches().await.is_empty());
+        assert!(!state_file.exists());
+        assert_eq!(events.lock().await.len(), 2);
     }
 
     #[tokio::test]
@@ -723,11 +1011,10 @@ mod tests {
 
         let stuck_file = ingest.join("Stuck.epub");
         std::fs::write(&stuck_file, b"still-here").unwrap();
+        let meta = std::fs::metadata(&stuck_file).unwrap();
 
         let events = Arc::new(Mutex::new(Vec::new()));
-        let notifier = Arc::new(RecordingNotifier {
-            events: Arc::clone(&events),
-        });
+        let notifier = Arc::new(RecordingNotifier::new(Arc::clone(&events)));
 
         let mgr = WatcherManager::new(
             ingest,
@@ -747,6 +1034,8 @@ mod tests {
             reply_message_id: 2,
             queued_at_unix_secs: now_unix_secs().saturating_sub(300),
             timeout_secs: 300,
+            file_dev: Some(meta.dev()),
+            file_ino: Some(meta.ino()),
         })
         .await;
 
@@ -757,11 +1046,12 @@ mod tests {
         assert_eq!(
             recorded[0],
             (
+                2,
                 "Stuck.epub".to_string(),
                 WatchResolution::TimedOut { timeout_secs: 300 }
             )
         );
-        let msg = format_resolution_markdown(&recorded[0].1);
+        let msg = format_resolution_markdown(&recorded[0].2);
         assert!(msg.contains("Still in ingest after 5m"));
     }
 
@@ -774,6 +1064,7 @@ mod tests {
 
         let book_file = ingest.join("Foundation.epub");
         std::fs::write(&book_file, b"epub-bytes").unwrap();
+        let meta = std::fs::metadata(&book_file).unwrap();
 
         // First instance registers watch and shuts down while file is still in INGEST_DIR
         let events1 = Arc::new(Mutex::new(Vec::new()));
@@ -783,9 +1074,7 @@ mod tests {
             Some(state_file.clone()),
             Duration::from_secs(60),
             Duration::from_secs(300),
-            Arc::new(RecordingNotifier {
-                events: Arc::clone(&events1),
-            }),
+            Arc::new(RecordingNotifier::new(Arc::clone(&events1))),
         );
         mgr1.register_watch(WatchEntry {
             filename: "Foundation.epub".to_string(),
@@ -796,6 +1085,8 @@ mod tests {
             reply_message_id: 9,
             queued_at_unix_secs: now_unix_secs(),
             timeout_secs: 300,
+            file_dev: Some(meta.dev()),
+            file_ino: Some(meta.ino()),
         })
         .await;
         mgr1.shutdown().await;
@@ -812,9 +1103,7 @@ mod tests {
             Some(state_file.clone()),
             Duration::from_millis(30),
             Duration::from_secs(300),
-            Arc::new(RecordingNotifier {
-                events: Arc::clone(&events2),
-            }),
+            Arc::new(RecordingNotifier::new(Arc::clone(&events2))),
         );
         mgr2.restore_persisted_watches().await;
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -824,6 +1113,7 @@ mod tests {
         assert_eq!(
             recorded[0],
             (
+                9,
                 "Foundation.epub".to_string(),
                 WatchResolution::PickedUp {
                     library_match: None
@@ -831,6 +1121,93 @@ mod tests {
             )
         );
         assert!(!state_file.exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_in_flight_notification_cleanly() {
+        let root = tempdir().unwrap();
+        let ingest = root.path().join("ingest");
+        std::fs::create_dir_all(&ingest).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let notifier = Arc::new(RecordingNotifier {
+            events: Arc::clone(&events),
+            delay: Duration::from_millis(120),
+        });
+
+        let mgr = WatcherManager::new(
+            ingest,
+            None,
+            None,
+            Duration::from_millis(20),
+            Duration::from_secs(10),
+            notifier,
+        );
+
+        // File is already absent so task immediately enters in-flight `notify()`.
+        mgr.register_watch(WatchEntry {
+            filename: "FastPickup.epub".to_string(),
+            message_header_md: "Queued: *FastPickup*".to_string(),
+            search_title: None,
+            search_author: None,
+            chat_id: 1,
+            reply_message_id: 42,
+            queued_at_unix_secs: now_unix_secs(),
+            timeout_secs: 10,
+            file_dev: None,
+            file_ino: None,
+        })
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        mgr.shutdown().await;
+
+        assert_eq!(events.lock().await.len(), 1);
+        assert!(mgr.active_watches().await.is_empty());
+    }
+
+    #[test]
+    fn library_scan_ignores_stale_folders_and_matches_recent_ones() {
+        let root = tempdir().unwrap();
+        let library = root.path();
+        std::fs::create_dir_all(library.join("Frank Herbert").join("Dune (42)")).unwrap();
+
+        // Threshold in the future simulates a pre-existing stale library folder -> must NOT match.
+        let future_threshold = SystemTime::now() + Duration::from_secs(3600);
+        assert_eq!(
+            find_matching_library_folder(library, "Dune", Some("Frank Herbert"), future_threshold),
+            None
+        );
+
+        // Threshold in the recent past -> matches cleanly (including "Last, First" author order).
+        let recent_threshold = SystemTime::now() - Duration::from_secs(60);
+        assert_eq!(
+            find_matching_library_folder(library, "Dune", Some("Herbert, Frank"), recent_threshold),
+            Some("Frank Herbert/Dune (42)".to_string())
+        );
+    }
+
+    #[test]
+    fn redacts_plain_and_url_encoded_secrets_without_allocating_when_clean() {
+        let secret = "123456789:AAH_secret_token";
+
+        let clean = redact_secret("normal log line without secrets", secret);
+        assert!(matches!(clean, Cow::Borrowed(_)));
+        assert_eq!(clean, "normal log line without secrets");
+
+        let plain = redact_secret(
+            "https://api.telegram.org/bot123456789:AAH_secret_token/getMe",
+            secret,
+        );
+        assert!(!plain.contains(secret));
+        assert!(plain.contains("[REDACTED]"));
+
+        let encoded = redact_secret(
+            "url=https://api.telegram.org/bot123456789%3AAAH_secret_token/file",
+            secret,
+        );
+        assert!(!encoded.contains("AAH_secret_token"));
+        assert!(encoded.contains("[REDACTED]"));
     }
 
     #[test]
