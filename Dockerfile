@@ -38,7 +38,7 @@ RUN xx-cargo build --release --locked \
 # =============================================================================
 # Stage 2: Minimal target-arch runtime image (~22 MB, <10 MB idle RAM)
 # =============================================================================
-FROM alpine:3.21
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -g 1000 appgroup \
