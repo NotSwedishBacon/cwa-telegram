@@ -3,7 +3,7 @@
 # =============================================================================
 # Stage 0: BuildKit cross-compilation helpers
 # =============================================================================
-FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.6.1 AS xx
+FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.10.0 AS xx
 
 # =============================================================================
 # Stage 1: Cross-compile static pure-Rust musl binary natively on $BUILDPLATFORM
