@@ -229,7 +229,7 @@ async fn async_main(config: Config) -> ExitCode {
         | EventTypeFlags::INTERACTION_CREATE
         | EventTypeFlags::MESSAGE_CREATE;
 
-    let exit_code = ExitCode::SUCCESS;
+    let mut exit_code = ExitCode::SUCCESS;
 
     loop {
         let item = tokio::select! {
@@ -242,10 +242,33 @@ async fn async_main(config: Config) -> ExitCode {
         };
 
         let Some(event_res) = item else {
+            warn!("Discord gateway event stream ended");
             break;
         };
 
         match event_res {
+            Ok(twilight_gateway::Event::GatewayClose(frame)) => {
+                if let Some(ref cf) = frame {
+                    // 4004 = Authentication failed, 4010-4014 = Invalid shard/sharding/version/intents
+                    let is_fatal_close = matches!(cf.code, 4004 | 4010..=4014);
+                    if is_fatal_close {
+                        error!(
+                            code = cf.code,
+                            reason = %cf.reason,
+                            "Discord gateway closed with fatal error (check DISCORD_BOT_TOKEN and Message Content Intent)"
+                        );
+                        exit_code = ExitCode::from(5);
+                    } else {
+                        warn!(
+                            code = cf.code,
+                            reason = %cf.reason,
+                            "Discord gateway closed; shard will reconnect if possible"
+                        );
+                    }
+                } else {
+                    warn!("Discord gateway closed without close frame");
+                }
+            }
             Ok(event) => {
                 let state_clone = Arc::clone(&state);
                 tokio::spawn(async move {
