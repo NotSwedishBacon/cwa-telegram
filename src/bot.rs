@@ -34,7 +34,6 @@ use crate::watcher::{
 
 const MAX_DISPLAY_TITLE_CHARS: usize = 256;
 const MAX_DISPLAY_AUTHOR_CHARS: usize = 256;
-const MAX_DISPLAY_ISBN_CHARS: usize = 64;
 
 const CMD_SET_CHANNEL: &str = "set-channel";
 const CMD_STATUS: &str = "status";
@@ -812,13 +811,8 @@ pub fn format_book_header(final_filename: &str, epub_meta: Option<&EpubMetadata>
         .and_then(|m| m.author_display())
         .filter(|s| !s.trim().is_empty())
         .map(|s| truncate_chars(s.trim(), MAX_DISPLAY_AUTHOR_CHARS));
-    let isbn = epub_meta
-        .and_then(|m| m.isbn.as_deref().or(m.identifier.as_deref()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, MAX_DISPLAY_ISBN_CHARS));
 
-    let headline = match (title.as_deref(), author.as_deref()) {
+    match (title.as_deref(), author.as_deref()) {
         (Some(t), Some(a)) => format!(
             "📖 **{}** by {}",
             escape_discord_markdown(t),
@@ -826,14 +820,7 @@ pub fn format_book_header(final_filename: &str, epub_meta: Option<&EpubMetadata>
         ),
         (Some(t), None) => format!("📖 **{}**", escape_discord_markdown(t)),
         (None, _) => format!("📖 **{}**", escape_discord_markdown(final_filename)),
-    };
-
-    let mut details = vec![format!("📄 `{}`", sanitize_discord_code(final_filename))];
-    if let Some(id_val) = isbn {
-        details.push(format!("🔖 `{}`", sanitize_discord_code(&id_val)));
     }
-
-    format!("{headline}\n{}", details.join(" • "))
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
@@ -874,13 +861,13 @@ mod tests {
         };
 
         let md = format_book_header("Dune.epub", Some(&meta));
-        assert!(md.starts_with("📖 **Dune** by Frank Herbert\n"));
-        assert!(md.contains("`Dune.epub`"));
-        assert!(md.contains("`9780441172719`"));
+        assert_eq!(md, "📖 **Dune** by Frank Herbert");
+        assert!(!md.contains("Dune.epub"));
+        assert!(!md.contains("9780441172719"));
 
         // Filename fallback when metadata is absent
         let fallback = format_book_header("My_Scan (2025).epub", None);
-        assert!(fallback.starts_with(r"📖 **My\_Scan (2025).epub**"));
+        assert_eq!(fallback, r"📖 **My\_Scan (2025).epub**");
 
         // Huge metadata stays well under Discord's 2000-character limit
         let huge = EpubMetadata {
