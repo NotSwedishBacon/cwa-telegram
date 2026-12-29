@@ -12,8 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Local, SecondsFormat};
-use teloxide::prelude::*;
-use teloxide::utils::command::BotCommands;
+use serenity::all::{Client, GatewayIntents, Http};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
@@ -22,10 +21,10 @@ use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
-use crate::bot::{build_dispatcher, AppState, Command};
+use crate::bot::{AppState, BotHandler, ChannelStore};
 use crate::config::{Config, SecretString, DEFAULT_INGEST_DIR, DEFAULT_STAGING_DIR};
 use crate::ingest::{check_directories_sync, startup_directory_check, IngestManager};
-use crate::watcher::{redact_error, redact_secret, TeloxideNotifier, WatcherManager};
+use crate::watcher::{redact_error, redact_secret, DiscordNotifier, WatcherManager};
 
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -73,9 +72,9 @@ fn main() -> ExitCode {
     runtime.block_on(async_main(config))
 }
 
-/// Lightweight container health probe (`cwa-telegram-ingest --healthcheck`).
+/// Lightweight container health probe (`cwa-discord --healthcheck`).
 /// Verifies `STAGING_DIR` and `INGEST_DIR` writability and shared mount without creating
-/// files inside `INGEST_DIR` or requiring Telegram credentials.
+/// files inside `INGEST_DIR` or requiring Discord credentials.
 fn run_healthcheck() -> ExitCode {
     let staging_dir = env::var("STAGING_DIR")
         .ok()
@@ -122,7 +121,7 @@ async fn async_main(config: Config) -> ExitCode {
         euid,
         egid,
         config = ?config,
-        "Starting cwa-telegram-ingest"
+        "Starting cwa-discord"
     );
 
     let health = startup_directory_check(
@@ -167,13 +166,8 @@ async fn async_main(config: Config) -> ExitCode {
         );
     }
 
-    let mut bot = Bot::new(config.bot_token.expose());
-    if let Some(ref api_url) = config.telegram_api_url {
-        bot = bot.set_api_url(api_url.clone());
-    }
-
-    let download_bot = match build_download_bot(&config) {
-        Ok(b) => b,
+    let http_client = match build_download_client() {
+        Ok(c) => c,
         Err(err) => {
             error!(error = %err, "Failed to initialize HTTP download client");
             return ExitCode::from(1);
@@ -183,27 +177,12 @@ async fn async_main(config: Config) -> ExitCode {
     // Install SIGINT/SIGTERM handlers once so no shutdown signal can be missed between phases.
     let mut shutdown_rx = spawn_shutdown_listener();
 
-    let bot_username =
-        match wait_for_telegram_ready(&bot, &config.bot_token, &mut shutdown_rx).await {
-            TelegramReadyOutcome::Connected { username } => username,
-            TelegramReadyOutcome::ShutdownRequested => {
-                info!("cwa-telegram-ingest shut down cleanly before polling started");
-                return ExitCode::SUCCESS;
-            }
-            TelegramReadyOutcome::FatalAuthError => {
-                return ExitCode::from(5);
-            }
-        };
+    let discord_http = Arc::new(Http::new(config.bot_token.expose()));
+    let notifier = Arc::new(DiscordNotifier::new(
+        Arc::clone(&discord_http),
+        config.bot_token.clone(),
+    ));
 
-    if let Err(err) = bot.set_my_commands(Command::bot_commands()).await {
-        let safe_err = redact_error(&err, config.bot_token.expose());
-        warn!(
-            error = %safe_err,
-            "Failed to register Telegram bot command menu (commands still work manually)"
-        );
-    }
-
-    let notifier = Arc::new(TeloxideNotifier::new(bot.clone(), config.bot_token.clone()));
     let watcher = WatcherManager::new(
         config.ingest_dir.clone(),
         config.calibre_library_dir.clone(),
@@ -222,124 +201,71 @@ async fn async_main(config: Config) -> ExitCode {
         config.max_file_bytes,
     );
 
+    let channels = ChannelStore::load(config.channel_state_file.clone());
+    let token_for_client = config.bot_token.clone();
+
     let state = Arc::new(AppState {
         config,
-        bot_username,
-        download_bot,
+        http_client,
         ingest,
         watcher: Arc::clone(&watcher),
+        channels,
         started_at: Instant::now(),
     });
 
     if *shutdown_rx.borrow() {
-        info!("Shutdown requested during startup; skipping polling");
+        info!("Shutdown requested during startup; skipping Discord gateway connection");
         watcher.shutdown().await;
         return ExitCode::SUCCESS;
     }
 
-    let mut dispatcher = build_dispatcher(bot, state);
-    let shutdown_token = dispatcher.shutdown_token();
+    let intents =
+        GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
 
+    let mut client = match Client::builder(token_for_client.expose(), intents)
+        .event_handler(BotHandler::new(state))
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            let safe_err = redact_error(&err, token_for_client.expose());
+            error!(error = %safe_err, "Failed to build Discord client");
+            watcher.shutdown().await;
+            return ExitCode::from(5);
+        }
+    };
+
+    let shard_manager = Arc::clone(&client.shard_manager);
     tokio::spawn(async move {
         if wait_for_shutdown_flag(&mut shutdown_rx).await {
-            info!("Shutdown signal received; stopping Telegram long-polling...");
-            if let Ok(fut) = shutdown_token.shutdown() {
-                fut.await;
-            }
+            info!("Shutdown signal received; stopping Discord gateway...");
+            shard_manager.shutdown_all().await;
         }
     });
 
-    dispatcher.dispatch().await;
+    let exit_code = match client.start().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let safe_err = redact_error(&err, token_for_client.expose());
+            error!(error = %safe_err, "Discord client exited with error");
+            ExitCode::from(5)
+        }
+    };
+
     watcher.shutdown().await;
-    info!("cwa-telegram-ingest shut down cleanly");
-    ExitCode::SUCCESS
+    info!("cwa-discord shut down cleanly");
+    exit_code
 }
 
-/// Build a dedicated `Bot` instance for file downloads with `connect_timeout` + `read_timeout`
-/// (idle chunk timeout) instead of `teloxide`'s default 17-second total request timeout, which
-/// can prematurely abort large/slow ebook downloads.
-fn build_download_bot(config: &Config) -> Result<Bot, String> {
-    let mut builder = reqwest::Client::builder()
+/// Build a dedicated `reqwest::Client` for streaming Discord CDN attachment downloads
+/// with explicit connect + idle chunk read timeouts.
+fn build_download_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .read_timeout(DOWNLOAD_READ_TIMEOUT)
-        .tcp_nodelay(true);
-
-    if let Ok(proxy_url) = env::var("TELOXIDE_PROXY") {
-        let trimmed = proxy_url.trim();
-        if !trimmed.is_empty() {
-            let proxy = reqwest::Proxy::all(trimmed)
-                .map_err(|e| format!("invalid TELOXIDE_PROXY `{trimmed}`: {e}"))?;
-            builder = builder.proxy(proxy);
-        }
-    }
-
-    let client = builder
+        .tcp_nodelay(true)
         .build()
-        .map_err(|e| format!("failed to construct reqwest download client: {e}"))?;
-
-    let mut bot = Bot::with_client(config.bot_token.expose(), client);
-    if let Some(ref api_url) = config.telegram_api_url {
-        bot = bot.set_api_url(api_url.clone());
-    }
-    Ok(bot)
-}
-
-enum TelegramReadyOutcome {
-    Connected { username: Option<String> },
-    ShutdownRequested,
-    FatalAuthError,
-}
-
-async fn wait_for_telegram_ready(
-    bot: &Bot,
-    secret_token: &SecretString,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> TelegramReadyOutcome {
-    let mut backoff_secs = 2u64;
-    loop {
-        if *shutdown_rx.borrow() {
-            return TelegramReadyOutcome::ShutdownRequested;
-        }
-
-        tokio::select! {
-            _ = wait_for_shutdown_flag(shutdown_rx) => {
-                return TelegramReadyOutcome::ShutdownRequested;
-            }
-            res = bot.get_me() => {
-                match res {
-                    Ok(me) => {
-                        let username = me.user.username.clone();
-                        info!(
-                            bot_username = ?username,
-                            bot_id = me.user.id.0,
-                            "Authenticated with Telegram Bot API; starting long-polling"
-                        );
-                        return TelegramReadyOutcome::Connected { username };
-                    }
-                    Err(teloxide::RequestError::Api(teloxide::ApiError::InvalidToken)) => {
-                        error!("Telegram API rejected TELEGRAM_BOT_TOKEN (401 InvalidToken)");
-                        return TelegramReadyOutcome::FatalAuthError;
-                    }
-                    Err(err) => {
-                        let safe_err = redact_error(&err, secret_token.expose());
-                        warn!(
-                            retry_in_secs = backoff_secs,
-                            error = %safe_err,
-                            "Telegram API not reachable yet (NAS/WAN may still be starting); retrying"
-                        );
-                    }
-                }
-            }
-        }
-
-        tokio::select! {
-            _ = wait_for_shutdown_flag(shutdown_rx) => {
-                return TelegramReadyOutcome::ShutdownRequested;
-            }
-            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-        }
-        backoff_secs = (backoff_secs * 2).min(30);
-    }
+        .map_err(|e| format!("failed to construct reqwest download client: {e}"))
 }
 
 fn spawn_shutdown_listener() -> watch::Receiver<bool> {
@@ -463,11 +389,11 @@ impl FormatTime for LocalTimer {
     }
 }
 
-/// Initialize `tracing-subscriber` using `RUST_LOG` (defaulting to `cwa_telegram_ingest=info,teloxide=warn`)
+/// Initialize `tracing-subscriber` using `RUST_LOG` (defaulting to `cwa_discord=info,serenity=warn`)
 /// with local timezone timestamps and `RedactingMakeWriter` so the bot token can NEVER be logged.
 fn init_tracing(secret_token: SecretString) {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("cwa_telegram_ingest=info,teloxide=warn"));
+        .unwrap_or_else(|_| EnvFilter::new("cwa_discord=info,serenity=warn"));
 
     let writer = RedactingMakeWriter {
         secret: Arc::new(secret_token),
@@ -533,8 +459,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redacting_writer_scrubs_tokens_split_across_writes_and_url_encoded() {
-        let secret = Arc::new(SecretString::new("987654:AAH_top_secret"));
+    fn redacting_writer_scrubs_tokens_split_across_writes() {
+        let secret = Arc::new(SecretString::new("MTIzNDU2.GhIjKl.top_secret_token"));
         let mut sink = Vec::new();
         {
             let mut writer = RedactingWriter {
@@ -543,19 +469,14 @@ mod tests {
                 sink: &mut sink,
             };
             // Split the token across multiple `write` calls to verify buffering handles boundaries.
+            writer.write_all(b"Authorization: Bot MTIzNDU2.").unwrap();
             writer
-                .write_all(b"GET https://api.telegram.org/bot987654:")
-                .unwrap();
-            writer
-                .write_all(b"AAH_top_secret/getFile?alt=987654%3AAAH_top_secret\n")
+                .write_all(b"GhIjKl.top_secret_token failed\n")
                 .unwrap();
         }
         let output = String::from_utf8(sink).unwrap();
-        assert!(!output.contains("987654:AAH_top_secret"));
-        assert!(!output.contains("AAH_top_secret"));
-        assert_eq!(
-            output,
-            "GET https://api.telegram.org/bot[REDACTED]/getFile?alt=[REDACTED]\n"
-        );
+        assert!(!output.contains("MTIzNDU2.GhIjKl.top_secret_token"));
+        assert!(!output.contains("top_secret_token"));
+        assert_eq!(output, "Authorization: Bot [REDACTED] failed\n");
     }
 }

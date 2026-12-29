@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  IMAGE_PACKAGE_NAME: cwa-telegram-ingest
+  IMAGE_PACKAGE_NAME: cwa-discord
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -67,8 +67,8 @@ jobs:
             type=semver,pattern={{major}}
             type=semver,pattern={{raw}}
           labels: |
-            org.opencontainers.image.title=cwa-telegram-ingest
-            org.opencontainers.image.description=Lightweight Rust Telegram bot for atomic ebook ingestion into Calibre-Web Automated (CWA)
+            org.opencontainers.image.title=cwa-discord
+            org.opencontainers.image.description=Lightweight Rust Discord bot for atomic ebook ingestion into Calibre-Web Automated (CWA)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=MIT
@@ -82,8 +82,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=cwa-telegram-ingest
-          cache-to: type=gha,mode=max,scope=cwa-telegram-ingest
+          cache-from: type=gha,scope=cwa-discord
+          cache-to: type=gha,mode=max,scope=cwa-discord
 
       - name: Write publish summary
         run: |

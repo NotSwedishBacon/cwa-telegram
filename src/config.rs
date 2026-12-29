@@ -5,17 +5,17 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use thiserror::Error;
-use url::Url;
 use zeroize::Zeroize;
 
 pub const DEFAULT_STAGING_DIR: &str = "/data/staging";
 pub const DEFAULT_INGEST_DIR: &str = "/data/ingest";
 const DEFAULT_ALLOWED_EXTENSIONS: &str = "epub";
-const DEFAULT_MAX_FILE_MB: u64 = 20;
+const DEFAULT_MAX_FILE_MB: u64 = 25;
 const DEFAULT_WATCH_POLL_SECS: u64 = 5;
 const DEFAULT_WATCH_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_UMASK: u32 = 0o002;
-const DEFAULT_STATE_FILENAME: &str = ".cwa-watch-state.json";
+const DEFAULT_WATCH_STATE_FILENAME: &str = ".cwa-watch-state.json";
+const DEFAULT_CHANNEL_STATE_FILENAME: &str = ".cwa-channels.json";
 
 /// Wrapper for sensitive tokens that prevents accidental logging via `Debug`/`Display`
 /// and zeroizes its backing buffer on drop.
@@ -62,9 +62,7 @@ pub enum ConfigError {
 #[derive(Clone)]
 pub struct Config {
     pub bot_token: SecretString,
-    pub telegram_api_url: Option<Url>,
-    pub allowed_user_ids: HashSet<i64>,
-    pub reject_unauthorized: bool,
+    pub allowed_server_ids: HashSet<u64>,
     pub allowed_extensions: BTreeSet<String>,
     pub max_file_mb: u64,
     pub max_file_bytes: u64,
@@ -72,6 +70,7 @@ pub struct Config {
     pub ingest_dir: PathBuf,
     pub calibre_library_dir: Option<PathBuf>,
     pub watch_state_file: Option<PathBuf>,
+    pub channel_state_file: PathBuf,
     pub watch_poll_interval: Duration,
     pub watch_timeout: Duration,
     pub puid: Option<u32>,
@@ -83,15 +82,14 @@ impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
             .field("bot_token", &self.bot_token)
-            .field("telegram_api_url", &self.telegram_api_url)
-            .field("allowed_user_ids_count", &self.allowed_user_ids.len())
-            .field("reject_unauthorized", &self.reject_unauthorized)
+            .field("allowed_server_ids_count", &self.allowed_server_ids.len())
             .field("allowed_extensions", &self.allowed_extensions)
             .field("max_file_mb", &self.max_file_mb)
             .field("staging_dir", &self.staging_dir)
             .field("ingest_dir", &self.ingest_dir)
             .field("calibre_library_dir", &self.calibre_library_dir)
             .field("watch_state_file", &self.watch_state_file)
+            .field("channel_state_file", &self.channel_state_file)
             .field("watch_poll_interval", &self.watch_poll_interval)
             .field("watch_timeout", &self.watch_timeout)
             .field("puid", &self.puid)
@@ -112,38 +110,15 @@ impl Config {
     where
         F: FnMut(&str) -> Option<String>,
     {
-        let bot_token = get_var("TELEGRAM_BOT_TOKEN")
-            .or_else(|| get_var("TELOXIDE_TOKEN"))
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        let bot_token = get_non_empty(&mut get_var, "DISCORD_BOT_TOKEN")
+            .or_else(|| get_non_empty(&mut get_var, "DISCORD_TOKEN"))
             .map(SecretString::new)
-            .ok_or(ConfigError::MissingVar("TELEGRAM_BOT_TOKEN"))?;
+            .ok_or(ConfigError::MissingVar("DISCORD_BOT_TOKEN"))?;
 
-        let telegram_api_url = match get_non_empty(&mut get_var, "TELEGRAM_API_URL") {
-            Some(raw) => {
-                let parsed = Url::parse(&raw).map_err(|e| ConfigError::InvalidValue {
-                    var: "TELEGRAM_API_URL",
-                    reason: format!("invalid URL: {e}"),
-                })?;
-                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                    return Err(ConfigError::InvalidValue {
-                        var: "TELEGRAM_API_URL",
-                        reason: "must be an http:// or https:// URL with a valid host".to_string(),
-                    });
-                }
-                Some(parsed)
-            }
-            None => None,
-        };
-
-        let raw_users = get_non_empty(&mut get_var, "ALLOWED_USER_IDS")
-            .ok_or(ConfigError::MissingVar("ALLOWED_USER_IDS"))?;
-        let allowed_user_ids = parse_allowed_user_ids(&raw_users)?;
-
-        let reject_unauthorized = match get_non_empty(&mut get_var, "REJECT_UNAUTHORIZED") {
-            Some(val) => parse_bool("REJECT_UNAUTHORIZED", &val)?,
-            None => false,
-        };
+        let raw_servers = get_non_empty(&mut get_var, "ALLOWED_SERVER_IDS")
+            .or_else(|| get_non_empty(&mut get_var, "ALLOWED_GUILD_IDS"))
+            .ok_or(ConfigError::MissingVar("ALLOWED_SERVER_IDS"))?;
+        let allowed_server_ids = parse_allowed_server_ids(&raw_servers)?;
 
         let raw_exts = get_non_empty(&mut get_var, "ALLOWED_EXTENSIONS")
             .unwrap_or_else(|| DEFAULT_ALLOWED_EXTENSIONS.to_string());
@@ -200,7 +175,23 @@ impl Config {
                     Some(candidate)
                 }
             }
-            None => Some(staging_dir.join(DEFAULT_STATE_FILENAME)),
+            None => Some(staging_dir.join(DEFAULT_WATCH_STATE_FILENAME)),
+        };
+
+        let channel_state_file = match get_non_empty(&mut get_var, "CHANNEL_STATE_FILE") {
+            Some(trimmed) => {
+                let candidate = PathBuf::from(trimmed);
+                if path_is_within(&candidate, &ingest_dir) {
+                    return Err(ConfigError::InvalidValue {
+                        var: "CHANNEL_STATE_FILE",
+                        reason:
+                            "must not be located inside INGEST_DIR (would trigger CWA inotify watcher)"
+                                .to_string(),
+                    });
+                }
+                candidate
+            }
+            None => staging_dir.join(DEFAULT_CHANNEL_STATE_FILENAME),
         };
 
         let watch_poll_secs = match get_non_empty(&mut get_var, "WATCH_POLL_SECS") {
@@ -245,9 +236,7 @@ impl Config {
 
         Ok(Self {
             bot_token,
-            telegram_api_url,
-            allowed_user_ids,
-            reject_unauthorized,
+            allowed_server_ids,
             allowed_extensions,
             max_file_mb,
             max_file_bytes,
@@ -255,6 +244,7 @@ impl Config {
             ingest_dir,
             calibre_library_dir,
             watch_state_file,
+            channel_state_file,
             watch_poll_interval: Duration::from_secs(watch_poll_secs),
             watch_timeout: Duration::from_secs(watch_timeout_secs),
             puid,
@@ -263,8 +253,8 @@ impl Config {
         })
     }
 
-    pub fn is_user_allowed(&self, user_id: i64) -> bool {
-        self.allowed_user_ids.contains(&user_id)
+    pub fn is_server_allowed(&self, server_id: u64) -> bool {
+        self.allowed_server_ids.contains(&server_id)
     }
 
     #[cfg(test)]
@@ -291,7 +281,7 @@ where
         .filter(|v| !v.is_empty())
 }
 
-pub fn parse_allowed_user_ids(raw: &str) -> Result<HashSet<i64>, ConfigError> {
+pub fn parse_allowed_server_ids(raw: &str) -> Result<HashSet<u64>, ConfigError> {
     let mut ids = HashSet::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
@@ -299,15 +289,15 @@ pub fn parse_allowed_user_ids(raw: &str) -> Result<HashSet<i64>, ConfigError> {
             continue;
         }
         let id = trimmed
-            .parse::<i64>()
+            .parse::<u64>()
             .map_err(|e| ConfigError::InvalidValue {
-                var: "ALLOWED_USER_IDS",
-                reason: format!("invalid Telegram user ID `{trimmed}`: {e}"),
+                var: "ALLOWED_SERVER_IDS",
+                reason: format!("invalid Discord server ID `{trimmed}`: {e}"),
             })?;
-        if id <= 0 {
+        if id == 0 {
             return Err(ConfigError::InvalidValue {
-                var: "ALLOWED_USER_IDS",
-                reason: format!("Telegram user ID must be positive, got `{id}`"),
+                var: "ALLOWED_SERVER_IDS",
+                reason: "Discord server ID must be greater than 0".to_string(),
             });
         }
         ids.insert(id);
@@ -315,7 +305,7 @@ pub fn parse_allowed_user_ids(raw: &str) -> Result<HashSet<i64>, ConfigError> {
 
     if ids.is_empty() {
         return Err(ConfigError::InvalidValue {
-            var: "ALLOWED_USER_IDS",
+            var: "ALLOWED_SERVER_IDS",
             reason: "allowlist cannot be empty".to_string(),
         });
     }
@@ -361,17 +351,6 @@ fn parse_positive_u64(var: &'static str, raw: &str) -> Result<u64, ConfigError> 
         });
     }
     Ok(value)
-}
-
-fn parse_bool(var: &'static str, raw: &str) -> Result<bool, ConfigError> {
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(ConfigError::InvalidValue {
-            var,
-            reason: format!("expected boolean (true/false/1/0), got `{raw}`"),
-        }),
-    }
 }
 
 pub fn parse_umask(raw: &str) -> Result<u32, ConfigError> {
@@ -428,28 +407,35 @@ mod tests {
 
     #[test]
     fn loads_minimal_defaults_and_redacts_token() {
-        let secret = "123456789:AAH_super_secret_bot_token_xyz";
+        let secret = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GhIjKl.super_secret_discord_token";
         let cfg = Config::from_lookup(make_lookup(&[
-            ("TELEGRAM_BOT_TOKEN", secret),
-            ("ALLOWED_USER_IDS", "111222333, 444555666 "),
+            ("DISCORD_BOT_TOKEN", secret),
+            (
+                "ALLOWED_SERVER_IDS",
+                "111222333444555666, 777888999000111222 ",
+            ),
         ]))
         .expect("config should parse");
 
-        assert!(cfg.is_user_allowed(111222333));
-        assert!(cfg.is_user_allowed(444555666));
-        assert!(!cfg.is_user_allowed(999999999));
+        assert!(cfg.is_server_allowed(111222333444555666));
+        assert!(cfg.is_server_allowed(777888999000111222));
+        assert!(!cfg.is_server_allowed(999999999999999999));
 
         assert!(cfg.is_extension_allowed("epub"));
         assert!(cfg.is_extension_allowed(".EPUB"));
         assert!(!cfg.is_extension_allowed("pdf"));
 
-        assert_eq!(cfg.max_file_mb, 20);
-        assert_eq!(cfg.max_file_bytes, 20 * 1024 * 1024);
+        assert_eq!(cfg.max_file_mb, 25);
+        assert_eq!(cfg.max_file_bytes, 25 * 1024 * 1024);
         assert_eq!(cfg.staging_dir, PathBuf::from("/data/staging"));
         assert_eq!(cfg.ingest_dir, PathBuf::from("/data/ingest"));
         assert_eq!(
             cfg.watch_state_file,
             Some(PathBuf::from("/data/staging/.cwa-watch-state.json"))
+        );
+        assert_eq!(
+            cfg.channel_state_file,
+            PathBuf::from("/data/staging/.cwa-channels.json")
         );
         assert_eq!(cfg.watch_poll_interval, Duration::from_secs(5));
         assert_eq!(cfg.watch_timeout, Duration::from_secs(300));
@@ -467,9 +453,8 @@ mod tests {
     #[test]
     fn parses_custom_extensions_and_options() {
         let cfg = Config::from_lookup(make_lookup(&[
-            ("TELOXIDE_TOKEN", "tok"),
-            ("ALLOWED_USER_IDS", "42"),
-            ("TELEGRAM_API_URL", "http://telegram-bot-api:8081"),
+            ("DISCORD_TOKEN", "tok"),
+            ("ALLOWED_GUILD_IDS", "42"),
             (
                 "ALLOWED_EXTENSIONS",
                 " .EPUB, kepub , mobi, azw3, PDF, cbz, cbr ",
@@ -479,72 +464,73 @@ mod tests {
             ("INGEST_DIR", "/mnt/books/ingest"),
             ("CALIBRE_LIBRARY_DIR", "/mnt/books/library"),
             ("WATCH_STATE_FILE", "none"),
+            ("CHANNEL_STATE_FILE", "/mnt/books/staging/channels.json"),
             ("WATCH_POLL_SECS", "3"),
             ("WATCH_TIMEOUT_SECS", "120"),
             ("PUID", "1026"),
             ("PGID", "100"),
             ("UMASK", "022"),
-            ("REJECT_UNAUTHORIZED", "true"),
         ]))
         .expect("custom config should parse");
 
         for ext in ["epub", "kepub", "mobi", "azw3", "pdf", "cbz", "cbr"] {
             assert!(cfg.is_extension_allowed(ext), "missing {ext}");
         }
-        assert_eq!(
-            cfg.telegram_api_url.as_ref().map(Url::as_str),
-            Some("http://telegram-bot-api:8081/")
-        );
         assert_eq!(cfg.max_file_bytes, 50 * 1024 * 1024);
         assert_eq!(cfg.watch_state_file, None);
+        assert_eq!(
+            cfg.channel_state_file,
+            PathBuf::from("/mnt/books/staging/channels.json")
+        );
         assert_eq!(cfg.puid, Some(1026));
         assert_eq!(cfg.pgid, Some(100));
         assert_eq!(cfg.umask, 0o022);
-        assert!(cfg.reject_unauthorized);
     }
 
     #[test]
-    fn rejects_invalid_user_ids_and_zero_limits() {
-        assert!(parse_allowed_user_ids("").is_err());
-        assert!(parse_allowed_user_ids(" , , ").is_err());
-        assert!(parse_allowed_user_ids("123,abc").is_err());
-        assert!(parse_allowed_user_ids("-55").is_err());
-        assert!(parse_allowed_user_ids("0").is_err());
+    fn rejects_invalid_server_ids_and_zero_limits() {
+        assert!(parse_allowed_server_ids("").is_err());
+        assert!(parse_allowed_server_ids(" , , ").is_err());
+        assert!(parse_allowed_server_ids("123,abc").is_err());
+        assert!(parse_allowed_server_ids("-55").is_err());
+        assert!(parse_allowed_server_ids("0").is_err());
 
         let same_dir = Config::from_lookup(make_lookup(&[
-            ("TELEGRAM_BOT_TOKEN", "tok"),
-            ("ALLOWED_USER_IDS", "1"),
+            ("DISCORD_BOT_TOKEN", "tok"),
+            ("ALLOWED_SERVER_IDS", "1"),
             ("STAGING_DIR", "/data/./same"),
             ("INGEST_DIR", "/data/same/"),
         ]));
         assert!(same_dir.is_err());
 
-        let bad_api_scheme = Config::from_lookup(make_lookup(&[
-            ("TELEGRAM_BOT_TOKEN", "tok"),
-            ("ALLOWED_USER_IDS", "1"),
-            ("TELEGRAM_API_URL", "file:///etc/passwd"),
-        ]));
-        assert!(bad_api_scheme.is_err());
-
         let state_in_ingest = Config::from_lookup(make_lookup(&[
-            ("TELEGRAM_BOT_TOKEN", "tok"),
-            ("ALLOWED_USER_IDS", "1"),
+            ("DISCORD_BOT_TOKEN", "tok"),
+            ("ALLOWED_SERVER_IDS", "1"),
             ("STAGING_DIR", "/data/staging"),
             ("INGEST_DIR", "/data/ingest"),
             ("WATCH_STATE_FILE", "/data/ingest/./.watch.json"),
         ]));
         assert!(state_in_ingest.is_err());
 
+        let channel_state_in_ingest = Config::from_lookup(make_lookup(&[
+            ("DISCORD_BOT_TOKEN", "tok"),
+            ("ALLOWED_SERVER_IDS", "1"),
+            ("STAGING_DIR", "/data/staging"),
+            ("INGEST_DIR", "/data/ingest"),
+            ("CHANNEL_STATE_FILE", "/data/ingest/.cwa-channels.json"),
+        ]));
+        assert!(channel_state_in_ingest.is_err());
+
         let zero_mb = Config::from_lookup(make_lookup(&[
-            ("TELEGRAM_BOT_TOKEN", "tok"),
-            ("ALLOWED_USER_IDS", "1"),
+            ("DISCORD_BOT_TOKEN", "tok"),
+            ("ALLOWED_SERVER_IDS", "1"),
             ("MAX_FILE_MB", "0"),
         ]));
         assert!(zero_mb.is_err());
 
         let bad_timeout = Config::from_lookup(make_lookup(&[
-            ("TELEGRAM_BOT_TOKEN", "tok"),
-            ("ALLOWED_USER_IDS", "1"),
+            ("DISCORD_BOT_TOKEN", "tok"),
+            ("ALLOWED_SERVER_IDS", "1"),
             ("WATCH_POLL_SECS", "10"),
             ("WATCH_TIMEOUT_SECS", "5"),
         ]));
