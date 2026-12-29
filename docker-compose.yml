@@ -15,7 +15,7 @@ services:
     environment:
       - TZ=${TZ:-UTC}
       - UMASK=${UMASK:-002}
-      - RUST_LOG=${RUST_LOG:-cwa_discord=info,serenity=warn}
+      - RUST_LOG=${RUST_LOG:-cwa_discord=info,twilight_gateway=warn,twilight_http=warn}
       - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN:?Set DISCORD_BOT_TOKEN in .env}
       - ALLOWED_SERVER_IDS=${ALLOWED_SERVER_IDS:?Set ALLOWED_SERVER_IDS in .env}
       - ALLOWED_EXTENSIONS=${ALLOWED_EXTENSIONS:-epub}

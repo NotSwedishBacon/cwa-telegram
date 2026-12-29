@@ -1,17 +1,28 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use serenity::all::{
-    Attachment, ChannelId, ChannelType, CommandInteraction, CommandOptionType, Context,
-    CreateCommand, CreateCommandOption, CreateInteractionResponse,
-    CreateInteractionResponseMessage, EventHandler, Guild, GuildId, Interaction, Message,
-    Permissions, Ready,
-};
-use serenity::async_trait;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
+use twilight_gateway::Event;
+use twilight_http::Client as HttpClient;
+use twilight_model::application::command::{
+    Command, CommandOption, CommandOptionType, CommandType,
+};
+use twilight_model::application::interaction::application_command::{
+    CommandData, CommandOptionValue,
+};
+use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
+use twilight_model::channel::message::MessageFlags;
+use twilight_model::channel::{Attachment, ChannelType, Message};
+use twilight_model::gateway::payload::incoming::GuildCreate;
+use twilight_model::guild::Permissions;
+use twilight_model::http::interaction::{
+    InteractionResponse, InteractionResponseData, InteractionResponseType,
+};
+use twilight_model::id::marker::{ApplicationMarker, ChannelMarker, GuildMarker};
+use twilight_model::id::Id;
 
 use crate::config::Config;
 use crate::epub::EpubMetadata;
@@ -106,6 +117,8 @@ impl ChannelStore {
 
 pub struct AppState {
     pub config: Config,
+    pub discord_http: Arc<HttpClient>,
+    pub application_id: OnceLock<Id<ApplicationMarker>>,
     pub http_client: reqwest::Client,
     pub ingest: IngestManager,
     pub watcher: Arc<WatcherManager>,
@@ -113,147 +126,203 @@ pub struct AppState {
     pub started_at: Instant,
 }
 
-pub struct BotHandler {
-    pub state: Arc<AppState>,
-}
-
-impl BotHandler {
-    pub fn new(state: Arc<AppState>) -> Self {
-        Self { state }
-    }
-}
-
-#[async_trait]
-impl EventHandler for BotHandler {
-    async fn ready(&self, ctx: Context, ready: Ready) {
-        info!(
-            bot_username = %ready.user.name,
-            bot_id = ready.user.id.get(),
-            guild_count = ready.guilds.len(),
-            "Connected to Discord gateway"
-        );
-
-        // Immediately leave any unapproved servers we are already in at startup.
-        for unavailable in &ready.guilds {
-            if !self.state.config.is_server_allowed(unavailable.id.get()) {
-                leave_unapproved_guild(&ctx, &self.state, unavailable.id, None).await;
+impl AppState {
+    async fn resolve_application_id(&self) -> Option<Id<ApplicationMarker>> {
+        if let Some(id) = self.application_id.get().copied() {
+            return Some(id);
+        }
+        match self.discord_http.current_user_application().await {
+            Ok(resp) => match resp.model().await {
+                Ok(app) => {
+                    let _ = self.application_id.set(app.id);
+                    Some(app.id)
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to deserialize current Discord application");
+                    None
+                }
+            },
+            Err(err) => {
+                let safe_err = redact_error(&err, self.config.bot_token.expose());
+                warn!(error = %safe_err, "Failed to fetch current Discord application ID");
+                None
             }
         }
     }
+}
 
-    async fn guild_create(&self, ctx: Context, guild: Guild, is_new: Option<bool>) {
-        let guild_id = guild.id;
-        if !self.state.config.is_server_allowed(guild_id.get()) {
-            leave_unapproved_guild(&ctx, &self.state, guild_id, Some(&guild.name)).await;
-            return;
-        }
-
-        info!(
-            guild_id = guild_id.get(),
-            guild_name = %guild.name,
-            is_new = ?is_new,
-            "Approved Discord server connected; registering slash commands"
-        );
-
-        let commands = build_guild_commands();
-        if let Err(err) = guild_id.set_commands(&ctx.http, commands).await {
-            let safe_err = redact_error(&err, self.state.config.bot_token.expose());
-            warn!(
-                guild_id = guild_id.get(),
-                guild_name = %guild.name,
-                error = %safe_err,
-                "Failed to register Discord slash commands for server"
+pub async fn handle_event(event: Event, state: Arc<AppState>) {
+    match event {
+        Event::Ready(ready) => {
+            let _ = state.application_id.set(ready.application.id);
+            info!(
+                bot_username = %ready.user.name,
+                bot_id = ready.user.id.get(),
+                guild_count = ready.guilds.len(),
+                "Connected to Discord gateway"
             );
-        }
-    }
 
-    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        let Interaction::Command(command) = interaction else {
-            return;
-        };
-
-        let Some(guild_id) = command.guild_id else {
-            respond_ephemeral(
-                &ctx,
-                &command,
-                "⛔ This bot can only be used inside an approved Discord server.",
-            )
-            .await;
-            return;
-        };
-
-        if !self.state.config.is_server_allowed(guild_id.get()) {
-            leave_unapproved_guild(&ctx, &self.state, guild_id, None).await;
-            return;
-        }
-
-        match command.data.name.as_str() {
-            CMD_SET_CHANNEL => handle_set_channel(&ctx, &command, guild_id, &self.state).await,
-            CMD_STATUS => handle_status(&ctx, &command, guild_id, &self.state).await,
-            CMD_HELP => handle_help(&ctx, &command, guild_id, &self.state).await,
-            other => {
-                debug!(command = other, "Ignoring unknown slash command");
+            // Immediately leave any unapproved servers we are already in at startup.
+            for unavailable in &ready.guilds {
+                if !state.config.is_server_allowed(unavailable.id.get()) {
+                    leave_unapproved_guild(&state, unavailable.id, None).await;
+                }
             }
         }
-    }
+        Event::GuildCreate(guild_create) => {
+            let (guild_id, guild_name) = match guild_create.as_ref() {
+                GuildCreate::Available(guild) => (guild.id, Some(guild.name.as_str())),
+                GuildCreate::Unavailable(unavail) => (unavail.id, None),
+            };
 
-    async fn message(&self, ctx: Context, msg: Message) {
-        if msg.author.bot {
-            return;
+            if !state.config.is_server_allowed(guild_id.get()) {
+                leave_unapproved_guild(&state, guild_id, guild_name).await;
+                return;
+            }
+
+            info!(
+                guild_id = guild_id.get(),
+                guild_name = ?guild_name,
+                "Approved Discord server connected; registering slash commands"
+            );
+
+            if let Some(app_id) = state.resolve_application_id().await {
+                let commands = build_guild_commands();
+                if let Err(err) = state
+                    .discord_http
+                    .interaction(app_id)
+                    .set_guild_commands(guild_id, &commands)
+                    .await
+                {
+                    let safe_err = redact_error(&err, state.config.bot_token.expose());
+                    warn!(
+                        guild_id = guild_id.get(),
+                        guild_name = ?guild_name,
+                        error = %safe_err,
+                        "Failed to register Discord slash commands for server"
+                    );
+                }
+            }
         }
-
-        let Some(guild_id) = msg.guild_id else {
-            return;
-        };
-
-        if !self.state.config.is_server_allowed(guild_id.get()) {
-            leave_unapproved_guild(&ctx, &self.state, guild_id, None).await;
-            return;
+        Event::InteractionCreate(interaction_create) => {
+            handle_interaction(interaction_create.0, &state).await;
         }
+        Event::MessageCreate(msg) => {
+            if msg.author.bot {
+                return;
+            }
 
-        let configured_channel = self.state.channels.get(guild_id.get()).await;
-        if configured_channel != Some(msg.channel_id.get()) {
-            return;
+            let Some(guild_id) = msg.guild_id else {
+                return;
+            };
+
+            if !state.config.is_server_allowed(guild_id.get()) {
+                leave_unapproved_guild(&state, guild_id, None).await;
+                return;
+            }
+
+            let configured_channel = state.channels.get(guild_id.get()).await;
+            if configured_channel != Some(msg.channel_id.get()) {
+                return;
+            }
+
+            if msg.attachments.is_empty() {
+                return;
+            }
+
+            handle_message_attachments(&msg.message, guild_id, &state).await;
         }
-
-        if msg.attachments.is_empty() {
-            return;
-        }
-
-        handle_message_attachments(&ctx, &msg, guild_id, &self.state).await;
+        _ => {}
     }
 }
 
-pub fn build_guild_commands() -> Vec<CreateCommand> {
+pub fn build_guild_commands() -> Vec<Command> {
     vec![
-        CreateCommand::new(CMD_SET_CHANNEL)
-            .description("Set the channel where users can upload ebooks for CWA ingestion")
-            .default_member_permissions(Permissions::MANAGE_CHANNELS)
-            .add_option(
-                CreateCommandOption::new(
-                    CommandOptionType::Channel,
-                    "channel",
-                    "Target channel for ebook uploads (defaults to the current channel)",
-                )
-                .channel_types(vec![
-                    ChannelType::Text,
-                    ChannelType::News,
+        Command {
+            application_id: None,
+            contexts: None,
+            default_member_permissions: Some(Permissions::MANAGE_CHANNELS),
+            description: "Set the channel where users can upload ebooks for CWA ingestion"
+                .to_string(),
+            description_localizations: None,
+            #[allow(deprecated)]
+            dm_permission: Some(false),
+            guild_id: None,
+            id: None,
+            integration_types: None,
+            kind: CommandType::ChatInput,
+            name: CMD_SET_CHANNEL.to_string(),
+            name_localizations: None,
+            nsfw: None,
+            options: vec![CommandOption {
+                autocomplete: None,
+                channel_types: Some(vec![
+                    ChannelType::GuildText,
+                    ChannelType::GuildAnnouncement,
                     ChannelType::PublicThread,
                     ChannelType::PrivateThread,
-                ])
-                .required(false),
-            ),
-        CreateCommand::new(CMD_STATUS)
-            .description("Show uptime, configured channel, active watches, and directory health"),
-        CreateCommand::new(CMD_HELP)
-            .description("Show bot usage, configured upload channel, and allowed formats"),
+                ]),
+                choices: None,
+                description: "Target channel for ebook uploads (defaults to the current channel)"
+                    .to_string(),
+                description_localizations: None,
+                file_types: None,
+                kind: CommandOptionType::Channel,
+                max_length: None,
+                max_value: None,
+                min_length: None,
+                min_value: None,
+                name: "channel".to_string(),
+                name_localizations: None,
+                options: None,
+                required: Some(false),
+            }],
+            version: Id::new(1),
+        },
+        Command {
+            application_id: None,
+            contexts: None,
+            default_member_permissions: None,
+            description: "Show uptime, configured channel, active watches, and directory health"
+                .to_string(),
+            description_localizations: None,
+            #[allow(deprecated)]
+            dm_permission: Some(false),
+            guild_id: None,
+            id: None,
+            integration_types: None,
+            kind: CommandType::ChatInput,
+            name: CMD_STATUS.to_string(),
+            name_localizations: None,
+            nsfw: None,
+            options: Vec::new(),
+            version: Id::new(1),
+        },
+        Command {
+            application_id: None,
+            contexts: None,
+            default_member_permissions: None,
+            description: "Show bot usage, configured upload channel, and allowed formats"
+                .to_string(),
+            description_localizations: None,
+            #[allow(deprecated)]
+            dm_permission: Some(false),
+            guild_id: None,
+            id: None,
+            integration_types: None,
+            kind: CommandType::ChatInput,
+            name: CMD_HELP.to_string(),
+            name_localizations: None,
+            nsfw: None,
+            options: Vec::new(),
+            version: Id::new(1),
+        },
     ]
 }
 
 async fn leave_unapproved_guild(
-    ctx: &Context,
     state: &AppState,
-    guild_id: GuildId,
+    guild_id: Id<GuildMarker>,
     guild_name: Option<&str>,
 ) {
     warn!(
@@ -261,7 +330,7 @@ async fn leave_unapproved_guild(
         guild_name = ?guild_name,
         "Server is not in ALLOWED_SERVER_IDS; leaving immediately"
     );
-    if let Err(err) = guild_id.leave(&ctx.http).await {
+    if let Err(err) = state.discord_http.leave_guild(guild_id).await {
         let safe_err = redact_error(&err, state.config.bot_token.expose());
         error!(
             guild_id = guild_id.get(),
@@ -278,20 +347,69 @@ async fn leave_unapproved_guild(
     }
 }
 
+async fn handle_interaction(interaction: Interaction, state: &Arc<AppState>) {
+    if interaction.kind != InteractionType::ApplicationCommand {
+        return;
+    }
+    let Some(InteractionData::ApplicationCommand(cmd_data)) = interaction.data.as_ref() else {
+        return;
+    };
+
+    let Some(guild_id) = interaction.guild_id else {
+        respond_ephemeral(
+            state,
+            &interaction,
+            "⛔ This bot can only be used inside an approved Discord server.",
+        )
+        .await;
+        return;
+    };
+
+    if !state.config.is_server_allowed(guild_id.get()) {
+        leave_unapproved_guild(state, guild_id, None).await;
+        return;
+    }
+
+    match cmd_data.name.as_str() {
+        CMD_SET_CHANNEL => handle_set_channel(&interaction, cmd_data, guild_id, state).await,
+        CMD_STATUS => handle_status(&interaction, guild_id, state).await,
+        CMD_HELP => handle_help(&interaction, guild_id, state).await,
+        other => {
+            debug!(command = other, "Ignoring unknown slash command");
+        }
+    }
+}
+
 async fn handle_set_channel(
-    ctx: &Context,
-    command: &CommandInteraction,
-    guild_id: GuildId,
+    interaction: &Interaction,
+    cmd_data: &CommandData,
+    guild_id: Id<GuildMarker>,
     state: &Arc<AppState>,
 ) {
-    let target_channel: ChannelId = command
-        .data
+    let option_channel: Option<Id<ChannelMarker>> = cmd_data
         .options
         .iter()
         .find(|opt| opt.name == "channel")
-        .and_then(|opt| opt.value.as_channel_id())
-        .unwrap_or(command.channel_id);
+        .and_then(|opt| match opt.value {
+            CommandOptionValue::Channel(id) => Some(id),
+            _ => None,
+        });
 
+    let target_channel = match option_channel.or_else(|| interaction.channel.as_ref().map(|c| c.id))
+    {
+        Some(ch) => ch,
+        None => {
+            respond_ephemeral(
+                state,
+                interaction,
+                "❌ Could not determine target channel. Specify the `channel` option explicitly.",
+            )
+            .await;
+            return;
+        }
+    };
+
+    let caller_id = interaction.author_id().map(|id| id.get());
     match state
         .channels
         .set(guild_id.get(), target_channel.get())
@@ -301,7 +419,7 @@ async fn handle_set_channel(
             info!(
                 guild_id = guild_id.get(),
                 channel_id = target_channel.get(),
-                user_id = command.user.id.get(),
+                user_id = ?caller_id,
                 "Configured Discord upload channel"
             );
             let reply = format!(
@@ -310,7 +428,7 @@ async fn handle_set_channel(
                 state.config.allowed_extensions_display(),
                 state.config.max_file_mb,
             );
-            respond_ephemeral(ctx, command, &reply).await;
+            respond_ephemeral(state, interaction, &reply).await;
         }
         Err(err) => {
             error!(
@@ -320,8 +438,8 @@ async fn handle_set_channel(
                 "Failed to persist configured upload channel"
             );
             respond_ephemeral(
-                ctx,
-                command,
+                state,
+                interaction,
                 "❌ Failed to save the upload channel configuration. Check bot logs.",
             )
             .await;
@@ -329,12 +447,7 @@ async fn handle_set_channel(
     }
 }
 
-async fn handle_help(
-    ctx: &Context,
-    command: &CommandInteraction,
-    guild_id: GuildId,
-    state: &Arc<AppState>,
-) {
+async fn handle_help(interaction: &Interaction, guild_id: Id<GuildMarker>, state: &Arc<AppState>) {
     let channel_display = match state.channels.get(guild_id.get()).await {
         Some(ch_id) => format!("<#{ch_id}>"),
         None => "Not configured yet (an admin must run `/set-channel`)".to_string(),
@@ -351,13 +464,12 @@ async fn handle_help(
         state.config.max_file_mb,
     );
 
-    respond_ephemeral(ctx, command, &text).await;
+    respond_ephemeral(state, interaction, &text).await;
 }
 
 async fn handle_status(
-    ctx: &Context,
-    command: &CommandInteraction,
-    guild_id: GuildId,
+    interaction: &Interaction,
+    guild_id: Id<GuildMarker>,
     state: &Arc<AppState>,
 ) {
     let uptime = format_duration_compact(state.started_at.elapsed().as_secs());
@@ -431,28 +543,37 @@ async fn handle_status(
         lines.push(format!("  *...and {} more*", active.len() - 15));
     }
 
-    respond_ephemeral(ctx, command, &lines.join("\n")).await;
+    respond_ephemeral(state, interaction, &lines.join("\n")).await;
 }
 
-async fn respond_ephemeral(ctx: &Context, command: &CommandInteraction, content: &str) {
-    let response = CreateInteractionResponse::Message(
-        CreateInteractionResponseMessage::new()
-            .content(content)
-            .ephemeral(true),
-    );
-    if let Err(err) = command.create_response(&ctx.http, response).await {
+async fn respond_ephemeral(state: &AppState, interaction: &Interaction, content: &str) {
+    let response = InteractionResponse {
+        kind: InteractionResponseType::ChannelMessageWithSource,
+        data: Some(InteractionResponseData {
+            content: Some(content.to_string()),
+            flags: Some(MessageFlags::EPHEMERAL),
+            ..InteractionResponseData::default()
+        }),
+    };
+
+    if let Err(err) = state
+        .discord_http
+        .interaction(interaction.application_id)
+        .create_response(interaction.id, &interaction.token, &response)
+        .await
+    {
+        let safe_err = redact_error(&err, state.config.bot_token.expose());
         warn!(
-            command = %command.data.name,
-            error = %err,
+            interaction_id = interaction.id.get(),
+            error = %safe_err,
             "Failed to send slash command response"
         );
     }
 }
 
 async fn handle_message_attachments(
-    ctx: &Context,
     msg: &Message,
-    guild_id: GuildId,
+    guild_id: Id<GuildMarker>,
     state: &Arc<AppState>,
 ) {
     // Process all attachments before registering watches so the original user message is never
@@ -460,8 +581,7 @@ async fn handle_message_attachments(
     let mut pending_watches = Vec::new();
 
     for attachment in &msg.attachments {
-        if let Some(entry) = process_single_attachment(ctx, msg, guild_id, attachment, state).await
-        {
+        if let Some(entry) = process_single_attachment(msg, guild_id, attachment, state).await {
             pending_watches.push(entry);
         }
     }
@@ -471,10 +591,27 @@ async fn handle_message_attachments(
     }
 }
 
+async fn reply_to_message(state: &AppState, msg: &Message, text: &str) {
+    if let Err(err) = state
+        .discord_http
+        .create_message(msg.channel_id)
+        .reply(msg.id)
+        .content(text)
+        .await
+    {
+        let safe_err = redact_error(&err, state.config.bot_token.expose());
+        warn!(
+            channel_id = msg.channel_id.get(),
+            message_id = msg.id.get(),
+            error = %safe_err,
+            "Failed to reply to upload message"
+        );
+    }
+}
+
 async fn process_single_attachment(
-    ctx: &Context,
     msg: &Message,
-    guild_id: GuildId,
+    guild_id: Id<GuildMarker>,
     attachment: &Attachment,
     state: &Arc<AppState>,
 ) -> Option<WatchEntry> {
@@ -489,20 +626,20 @@ async fn process_single_attachment(
                 error = %err,
                 "Rejected upload filename/extension"
             );
-            let _ = msg
-                .reply(
-                    &ctx.http,
-                    format!(
-                        "❌ Rejected upload `{}`: {err}",
-                        sanitize_discord_code(&attachment.filename)
-                    ),
-                )
-                .await;
+            reply_to_message(
+                state,
+                msg,
+                &format!(
+                    "❌ Rejected upload `{}`: {err}",
+                    sanitize_discord_code(&attachment.filename)
+                ),
+            )
+            .await;
             return None;
         }
     };
 
-    let declared_size = Some(u64::from(attachment.size));
+    let declared_size = Some(attachment.size);
     if let Err(err) = state.ingest.validate_declared_size(declared_size) {
         info!(
             guild_id = guild_id.get(),
@@ -512,12 +649,12 @@ async fn process_single_attachment(
             error = %err,
             "Rejected upload size before download"
         );
-        let _ = msg
-            .reply(
-                &ctx.http,
-                format_user_ingest_error(&err, state.config.max_file_mb),
-            )
-            .await;
+        reply_to_message(
+            state,
+            msg,
+            &format_user_ingest_error(&err, state.config.max_file_mb),
+        )
+        .await;
         return None;
     }
 
@@ -535,12 +672,12 @@ async fn process_single_attachment(
                     error = %safe_err,
                     "Discord CDN returned HTTP error for attachment"
                 );
-                let _ = msg
-                    .reply(
-                        &ctx.http,
-                        "❌ Could not download attachment from Discord; please try again.",
-                    )
-                    .await;
+                reply_to_message(
+                    state,
+                    msg,
+                    "❌ Could not download attachment from Discord; please try again.",
+                )
+                .await;
                 return None;
             }
         },
@@ -553,12 +690,12 @@ async fn process_single_attachment(
                 error = %safe_err,
                 "Failed to download attachment from Discord CDN"
             );
-            let _ = msg
-                .reply(
-                    &ctx.http,
-                    "❌ Could not download attachment from Discord; please try again.",
-                )
-                .await;
+            reply_to_message(
+                state,
+                msg,
+                "❌ Could not download attachment from Discord; please try again.",
+            )
+            .await;
             return None;
         }
     };
@@ -579,12 +716,12 @@ async fn process_single_attachment(
                 error = %safe_err,
                 "Staging/validation/ingest failed"
             );
-            let _ = msg
-                .reply(
-                    &ctx.http,
-                    format_user_ingest_error_redacted(&err, state.config.max_file_mb, secret),
-                )
-                .await;
+            reply_to_message(
+                state,
+                msg,
+                &format_user_ingest_error_redacted(&err, state.config.max_file_mb, secret),
+            )
+            .await;
             return None;
         }
     };
@@ -605,8 +742,25 @@ async fn process_single_attachment(
     // Post as a standalone channel message (not a reply to the user's message) so that when the
     // user's original message with the epub attachment is deleted on success, this confirmation
     // message remains clean without a "Original message was deleted" banner.
-    let sent = match msg.channel_id.say(&ctx.http, &initial_status).await {
-        Ok(sent_msg) => sent_msg,
+    let sent_msg = match state
+        .discord_http
+        .create_message(msg.channel_id)
+        .content(&initial_status)
+        .await
+    {
+        Ok(resp) => match resp.model().await {
+            Ok(m) => m,
+            Err(err) => {
+                error!(
+                    guild_id = guild_id.get(),
+                    user_id,
+                    final_filename = %outcome.final_filename,
+                    error = %err,
+                    "File was placed in INGEST_DIR, but failed to parse Discord queued status response"
+                );
+                return None;
+            }
+        },
         Err(err) => {
             let safe_err = redact_error(&err, secret);
             error!(
@@ -636,7 +790,7 @@ async fn process_single_attachment(
         search_title,
         search_author,
         channel_id: msg.channel_id.get(),
-        status_message_id: sent.id.get(),
+        status_message_id: sent_msg.id.get(),
         original_message_id: Some(msg.id.get()),
         queued_at_unix_secs: now_unix_secs(),
         timeout_secs: state.watcher.default_timeout_secs(),

@@ -8,7 +8,7 @@ Configure an upload channel with `/set-channel` in an approved Discord server: a
 
 ## Features
 
-- **Tiny Footprint:** Pure-Rust dependencies (`tokio`, `serenity` + `rustls`, `zip` + `zlib-rs`, `roxmltree`) compiled into a single static `musl` binary inside a minimal Alpine runtime image with a built-in `--healthcheck` Docker probe. No inbound ports or webhooks needed.
+- **Tiny Footprint:** Pure-Rust dependencies (`tokio`, `twilight` + `rustls`, `zip` + `zlib-rs`, `roxmltree`) compiled into a single static `musl` binary inside a minimal Alpine runtime image with a built-in `--healthcheck` Docker probe. No inbound ports or webhooks needed.
 - **Strict Server Allowlist with Auto-Leave:** Only Discord server (guild) IDs listed in `ALLOWED_SERVER_IDS` are permitted. If the bot is in or invited to any unapproved server, it **immediately leaves** that server.
 - **Per-Server Upload Channel (`/set-channel`):** Server admins (`Manage Channels` permission) run `/set-channel` (optionally picking a channel, defaulting to the current channel). Any member of the server can then upload ebooks to that channel. Channel assignments are persisted to JSON across restarts.
 - **Clean Channel History:** Once CWA picks up the file from `INGEST_DIR`, the bot deletes the user's original message with the `.epub` attachment and updates its status message to `✅ This book was uploaded successfully.` (plus `📚 Appeared in library: Author/Title (ID)` if `CALIBRE_LIBRARY_DIR` is mounted).
@@ -122,7 +122,7 @@ sudo docker compose pull && sudo docker compose up -d
 | `PUID` / `PGID` | No | `1026` / `100` (Compose) | Effective UID/GID (used by Compose `user:` or dropped at startup if UID 0). |
 | `UMASK` | No | `002` | Octal process umask applied at startup (`002` or `022`). |
 | `TZ` | No | `UTC` | IANA timezone for local container log timestamps (e.g. `Europe/Stockholm`). |
-| `RUST_LOG` | No | `cwa_discord=info,serenity=warn` | `tracing` log filter. |
+| `RUST_LOG` | No | `cwa_discord=info,twilight_gateway=warn,twilight_http=warn` | `tracing` log filter. |
 
 ---
 

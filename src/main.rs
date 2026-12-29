@@ -8,11 +8,10 @@ use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, SecondsFormat};
-use serenity::all::{Client, GatewayIntents, Http};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
@@ -20,8 +19,10 @@ use tracing_subscriber::fmt::format::Writer as FmtWriter;
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::EnvFilter;
+use twilight_gateway::{CloseFrame, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
+use twilight_http::Client as HttpClient;
 
-use crate::bot::{AppState, BotHandler, ChannelStore};
+use crate::bot::{handle_event, AppState, ChannelStore};
 use crate::config::{Config, SecretString, DEFAULT_INGEST_DIR, DEFAULT_STAGING_DIR};
 use crate::ingest::{check_directories_sync, startup_directory_check, IngestManager};
 use crate::watcher::{redact_error, redact_secret, DiscordNotifier, WatcherManager};
@@ -177,7 +178,7 @@ async fn async_main(config: Config) -> ExitCode {
     // Install SIGINT/SIGTERM handlers once so no shutdown signal can be missed between phases.
     let mut shutdown_rx = spawn_shutdown_listener();
 
-    let discord_http = Arc::new(Http::new(config.bot_token.expose()));
+    let discord_http = Arc::new(HttpClient::new(config.bot_token.expose().to_string()));
     let notifier = Arc::new(DiscordNotifier::new(
         Arc::clone(&discord_http),
         config.bot_token.clone(),
@@ -202,10 +203,12 @@ async fn async_main(config: Config) -> ExitCode {
     );
 
     let channels = ChannelStore::load(config.channel_state_file.clone());
-    let token_for_client = config.bot_token.clone();
+    let token_for_shard = config.bot_token.clone();
 
     let state = Arc::new(AppState {
         config,
+        discord_http,
+        application_id: OnceLock::new(),
         http_client,
         ingest,
         watcher: Arc::clone(&watcher),
@@ -219,38 +222,42 @@ async fn async_main(config: Config) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let intents =
-        GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
+    let intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT;
+    let mut shard = Shard::new(ShardId::ONE, token_for_shard.expose().to_string(), intents);
+    let event_types = EventTypeFlags::READY
+        | EventTypeFlags::GUILD_CREATE
+        | EventTypeFlags::INTERACTION_CREATE
+        | EventTypeFlags::MESSAGE_CREATE;
 
-    let mut client = match Client::builder(token_for_client.expose(), intents)
-        .event_handler(BotHandler::new(state))
-        .await
-    {
-        Ok(c) => c,
-        Err(err) => {
-            let safe_err = redact_error(&err, token_for_client.expose());
-            error!(error = %safe_err, "Failed to build Discord client");
-            watcher.shutdown().await;
-            return ExitCode::from(5);
-        }
-    };
+    let exit_code = ExitCode::SUCCESS;
 
-    let shard_manager = Arc::clone(&client.shard_manager);
-    tokio::spawn(async move {
-        if wait_for_shutdown_flag(&mut shutdown_rx).await {
-            info!("Shutdown signal received; stopping Discord gateway...");
-            shard_manager.shutdown_all().await;
-        }
-    });
+    loop {
+        let item = tokio::select! {
+            _ = wait_for_shutdown_flag(&mut shutdown_rx) => {
+                info!("Shutdown signal received; closing Discord gateway shard...");
+                shard.close(CloseFrame::NORMAL);
+                break;
+            }
+            next = shard.next_event(event_types) => next,
+        };
 
-    let exit_code = match client.start().await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            let safe_err = redact_error(&err, token_for_client.expose());
-            error!(error = %safe_err, "Discord client exited with error");
-            ExitCode::from(5)
+        let Some(event_res) = item else {
+            break;
+        };
+
+        match event_res {
+            Ok(event) => {
+                let state_clone = Arc::clone(&state);
+                tokio::spawn(async move {
+                    handle_event(event, state_clone).await;
+                });
+            }
+            Err(err) => {
+                let safe_err = redact_error(&err, token_for_shard.expose());
+                warn!(error = %safe_err, "Discord gateway receive error; continuing");
+            }
         }
-    };
+    }
 
     watcher.shutdown().await;
     info!("cwa-discord shut down cleanly");
@@ -389,11 +396,12 @@ impl FormatTime for LocalTimer {
     }
 }
 
-/// Initialize `tracing-subscriber` using `RUST_LOG` (defaulting to `cwa_discord=info,serenity=warn`)
+/// Initialize `tracing-subscriber` using `RUST_LOG` (defaulting to `cwa_discord=info,twilight_gateway=warn,twilight_http=warn`)
 /// with local timezone timestamps and `RedactingMakeWriter` so the bot token can NEVER be logged.
 fn init_tracing(secret_token: SecretString) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("cwa_discord=info,serenity=warn"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("cwa_discord=info,twilight_gateway=warn,twilight_http=warn")
+    });
 
     let writer = RedactingMakeWriter {
         secret: Arc::new(secret_token),

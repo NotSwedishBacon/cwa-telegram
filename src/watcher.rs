@@ -8,10 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serenity::all::{ChannelId, EditMessage, Http, HttpError, MessageId};
 use tokio::sync::{watch, Mutex, Semaphore};
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
+use twilight_http::error::ErrorType;
+use twilight_http::Client as HttpClient;
+use twilight_model::id::marker::{ChannelMarker, MessageMarker};
+use twilight_model::id::Id;
 
 use crate::config::SecretString;
 
@@ -79,12 +82,12 @@ pub trait WatchNotifier: Send + Sync + 'static {
 }
 
 pub struct DiscordNotifier {
-    http: Arc<Http>,
+    http: Arc<HttpClient>,
     bot_token_for_redaction: SecretString,
 }
 
 impl DiscordNotifier {
-    pub fn new(http: Arc<Http>, bot_token_for_redaction: SecretString) -> Self {
+    pub fn new(http: Arc<HttpClient>, bot_token_for_redaction: SecretString) -> Self {
         Self {
             http,
             bot_token_for_redaction,
@@ -92,22 +95,17 @@ impl DiscordNotifier {
     }
 }
 
-fn is_discord_not_found(err: &serenity::Error) -> bool {
-    matches!(
-        err,
-        serenity::Error::Http(HttpError::UnsuccessfulRequest(resp))
-            if resp.status_code.as_u16() == 404
-    )
+fn is_discord_not_found(err: &twilight_http::Error) -> bool {
+    matches!(err.kind(), ErrorType::Response { status, .. } if status.get() == 404)
 }
 
-fn is_transient_discord_error(err: &serenity::Error) -> bool {
-    match err {
-        serenity::Error::Http(HttpError::Request(_)) => true,
-        serenity::Error::Http(HttpError::UnsuccessfulRequest(resp)) => {
-            let status = resp.status_code.as_u16();
-            status == 429 || status >= 500
+fn is_transient_discord_error(err: &twilight_http::Error) -> bool {
+    match err.kind() {
+        ErrorType::RequestError | ErrorType::RequestTimedOut => true,
+        ErrorType::Response { status, .. } => {
+            let code = status.get();
+            code == 429 || code >= 500
         }
-        serenity::Error::Io(_) => true,
         _ => false,
     }
 }
@@ -119,18 +117,18 @@ impl WatchNotifier for DiscordNotifier {
         resolution: &'a WatchResolution,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let channel_id = ChannelId::new(entry.channel_id);
-            let status_msg_id = MessageId::new(entry.status_message_id);
+            let channel_id = Id::<ChannelMarker>::new(entry.channel_id);
+            let status_msg_id = Id::<MessageMarker>::new(entry.status_message_id);
             let secret = self.bot_token_for_redaction.expose();
 
             // On confirmed ingest pickup, delete the user's original message containing the ebook
             // attachment while retaining the bot's confirmation message in the channel.
             if matches!(resolution, WatchResolution::PickedUp { .. }) {
                 if let Some(orig_id) = entry.original_message_id {
-                    let orig_msg_id = MessageId::new(orig_id);
+                    let orig_msg_id = Id::<MessageMarker>::new(orig_id);
                     for attempt in 0..NOTIFY_MAX_ATTEMPTS {
-                        match channel_id.delete_message(&self.http, orig_msg_id).await {
-                            Ok(()) => {
+                        match self.http.delete_message(channel_id, orig_msg_id).await {
+                            Ok(_) => {
                                 info!(
                                     filename = %entry.filename,
                                     channel_id = entry.channel_id,
@@ -175,14 +173,12 @@ impl WatchNotifier for DiscordNotifier {
             let full_text = format!("{}\n{}", entry.message_header, status_text);
 
             // Attempt to edit the bot's status message in-place with bounded transient retries.
-            let mut last_edit_err: Option<serenity::Error> = None;
+            let mut last_edit_err: Option<twilight_http::Error> = None;
             for attempt in 0..NOTIFY_MAX_ATTEMPTS {
-                match channel_id
-                    .edit_message(
-                        &self.http,
-                        status_msg_id,
-                        EditMessage::new().content(&full_text),
-                    )
+                match self
+                    .http
+                    .update_message(channel_id, status_msg_id)
+                    .content(Some(&full_text))
                     .await
                 {
                     Ok(_) => return,
@@ -218,7 +214,12 @@ impl WatchNotifier for DiscordNotifier {
 
             // Fallback: post a standalone confirmation message in the channel.
             for attempt in 0..NOTIFY_MAX_ATTEMPTS {
-                match channel_id.say(&self.http, &full_text).await {
+                match self
+                    .http
+                    .create_message(channel_id)
+                    .content(&full_text)
+                    .await
+                {
                     Ok(_) => return,
                     Err(send_err) => {
                         if is_transient_discord_error(&send_err)

@@ -51,7 +51,7 @@ COPY --from=builder /usr/local/bin/cwa-discord /usr/local/bin/cwa-discord
 ENV STAGING_DIR=/data/staging \
     INGEST_DIR=/data/ingest \
     UMASK=002 \
-    RUST_LOG=cwa_discord=info,serenity=warn
+    RUST_LOG=cwa_discord=info,twilight_gateway=warn,twilight_http=warn
 
 # Overridden cleanly by `user: "${PUID}:${PGID}"` in docker-compose.yml on Synology NAS
 USER 1000:1000
