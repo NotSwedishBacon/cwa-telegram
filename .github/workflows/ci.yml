@@ -72,5 +72,5 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
-          cache-from: type=gha,scope=cwa-discord
-          cache-to: type=gha,mode=max,scope=cwa-discord
+          cache-from: type=gha,scope=cwa-telegram-ingest
+          cache-to: type=gha,mode=max,scope=cwa-telegram-ingest

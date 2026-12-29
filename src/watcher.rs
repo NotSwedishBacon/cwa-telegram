@@ -8,17 +8,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use teloxide::prelude::*;
+use teloxide::types::{ChatId, MessageId, ParseMode};
+use teloxide::{ApiError, RequestError};
 use tokio::sync::{watch, Mutex, Semaphore};
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
-use twilight_http::error::ErrorType;
-use twilight_http::Client as HttpClient;
-use twilight_model::id::marker::{ChannelMarker, MessageMarker};
-use twilight_model::id::Id;
 
 use crate::config::SecretString;
 
 const NOTIFY_MAX_ATTEMPTS: usize = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 30;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Persistent record for an active watched file inside `INGEST_DIR`.
@@ -26,19 +26,16 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct WatchEntry {
     /// Final filename inside `INGEST_DIR` (unique while the file sits in `INGEST_DIR`).
     pub filename: String,
-    /// Pre-formatted Discord Markdown header lines (e.g. `**Dune** by Frank Herbert\n📄 ...`).
-    pub message_header: String,
+    /// Pre-formatted MarkdownV2 header lines (e.g. `Queued: *Dune* by Frank Herbert\n📄 ...`).
+    pub message_header_md: String,
     /// Plain-text book title (if known) for optional read-only `CALIBRE_LIBRARY_DIR` matching.
     pub search_title: Option<String>,
     /// Plain-text primary author (if known) for optional read-only `CALIBRE_LIBRARY_DIR` matching.
     pub search_author: Option<String>,
-    /// Target Discord channel ID.
-    pub channel_id: u64,
-    /// Message ID of the bot's status message so we can edit it in-place upon resolution.
-    pub status_message_id: u64,
-    /// Message ID of the user's original message containing the attachment (deleted on ingest success).
-    #[serde(default)]
-    pub original_message_id: Option<u64>,
+    /// Target Telegram chat ID.
+    pub chat_id: i64,
+    /// Message ID of the bot's initial `Queued:` reply so we can edit it in-place.
+    pub reply_message_id: i32,
     /// Unix epoch timestamp (seconds) when the file was moved into `INGEST_DIR`.
     pub queued_at_unix_secs: u64,
     /// Timeout window in seconds for this watch.
@@ -52,9 +49,9 @@ pub struct WatchEntry {
 }
 
 impl WatchEntry {
-    /// Unique identifier for this watch (every queued status message in a channel has a distinct ID).
-    pub fn watch_key(&self) -> (u64, u64) {
-        (self.channel_id, self.status_message_id)
+    /// Unique identifier for this watch (every queued reply message in a chat has a distinct ID).
+    pub fn watch_key(&self) -> (i64, i32) {
+        (self.chat_id, self.reply_message_id)
     }
 
     pub fn elapsed_secs(&self) -> u64 {
@@ -72,7 +69,7 @@ pub enum WatchResolution {
     TimedOut { timeout_secs: u64 },
 }
 
-/// Abstraction over Discord notification delivery so watcher polling can be unit-tested cleanly.
+/// Abstraction over Telegram notification delivery so watcher polling can be unit-tested cleanly.
 pub trait WatchNotifier: Send + Sync + 'static {
     fn notify<'a>(
         &'a self,
@@ -81,120 +78,72 @@ pub trait WatchNotifier: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
-pub struct DiscordNotifier {
-    http: Arc<HttpClient>,
+pub struct TeloxideNotifier {
+    bot: Bot,
     bot_token_for_redaction: SecretString,
 }
 
-impl DiscordNotifier {
-    pub fn new(http: Arc<HttpClient>, bot_token_for_redaction: SecretString) -> Self {
+impl TeloxideNotifier {
+    pub fn new(bot: Bot, bot_token_for_redaction: SecretString) -> Self {
         Self {
-            http,
+            bot,
             bot_token_for_redaction,
         }
     }
 }
 
-fn is_discord_not_found(err: &twilight_http::Error) -> bool {
-    matches!(err.kind(), ErrorType::Response { status, .. } if status.get() == 404)
-}
-
-fn is_transient_discord_error(err: &twilight_http::Error) -> bool {
-    match err.kind() {
-        ErrorType::RequestError | ErrorType::RequestTimedOut => true,
-        ErrorType::Response { status, .. } => {
-            let code = status.get();
-            code == 429 || code >= 500
+fn transient_retry_delay(err: &RequestError, attempt: usize) -> Option<Duration> {
+    match err {
+        RequestError::RetryAfter(secs) => Some(
+            secs.duration()
+                .min(Duration::from_secs(MAX_RETRY_AFTER_SECS)),
+        ),
+        RequestError::Network(_) | RequestError::Io(_) => {
+            Some(Duration::from_secs(1u64 << attempt.min(3)))
         }
-        _ => false,
+        _ => None,
     }
 }
 
-impl WatchNotifier for DiscordNotifier {
+impl WatchNotifier for TeloxideNotifier {
     fn notify<'a>(
         &'a self,
         entry: &'a WatchEntry,
         resolution: &'a WatchResolution,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let channel_id = Id::<ChannelMarker>::new(entry.channel_id);
-            let status_msg_id = Id::<MessageMarker>::new(entry.status_message_id);
+            let status_md = format_resolution_markdown(resolution);
+            let full_md = format!("{}\n{}", entry.message_header_md, status_md);
+
+            let chat_id = ChatId(entry.chat_id);
+            let msg_id = MessageId(entry.reply_message_id);
             let secret = self.bot_token_for_redaction.expose();
 
-            // On confirmed ingest pickup, delete the user's original message containing the ebook
-            // attachment while retaining the bot's confirmation message in the channel.
-            if matches!(resolution, WatchResolution::PickedUp { .. }) {
-                if let Some(orig_id) = entry.original_message_id {
-                    let orig_msg_id = Id::<MessageMarker>::new(orig_id);
-                    for attempt in 0..NOTIFY_MAX_ATTEMPTS {
-                        match self.http.delete_message(channel_id, orig_msg_id).await {
-                            Ok(_) => {
-                                info!(
-                                    filename = %entry.filename,
-                                    channel_id = entry.channel_id,
-                                    original_message_id = orig_id,
-                                    "Deleted original user message with attachment after CWA ingest"
-                                );
-                                break;
-                            }
-                            Err(err) if is_discord_not_found(&err) => {
-                                debug!(
-                                    filename = %entry.filename,
-                                    channel_id = entry.channel_id,
-                                    original_message_id = orig_id,
-                                    "Original user message already deleted"
-                                );
-                                break;
-                            }
-                            Err(err) => {
-                                if is_transient_discord_error(&err)
-                                    && attempt + 1 < NOTIFY_MAX_ATTEMPTS
-                                {
-                                    let delay = Duration::from_secs(1u64 << attempt.min(3));
-                                    tokio::time::sleep(delay).await;
-                                    continue;
-                                }
-                                let safe_err = redact_error(&err, secret);
-                                warn!(
-                                    filename = %entry.filename,
-                                    channel_id = entry.channel_id,
-                                    original_message_id = orig_id,
-                                    error = %safe_err,
-                                    "Failed to delete original user message (ensure bot has Manage Messages permission)"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let status_text = format_resolution_text(resolution);
-            let full_text = format!("{}\n{}", entry.message_header, status_text);
-
-            // Attempt to edit the bot's status message in-place with bounded transient retries.
-            let mut last_edit_err: Option<twilight_http::Error> = None;
+            // Attempt to edit the original `Queued:` reply in-place with bounded transient retries.
+            let mut last_edit_err: Option<RequestError> = None;
             for attempt in 0..NOTIFY_MAX_ATTEMPTS {
                 match self
-                    .http
-                    .update_message(channel_id, status_msg_id)
-                    .content(Some(&full_text))
+                    .bot
+                    .edit_message_text(chat_id, msg_id, &full_md)
+                    .parse_mode(ParseMode::MarkdownV2)
                     .await
                 {
                     Ok(_) => return,
+                    Err(RequestError::Api(ApiError::MessageNotModified)) => return,
                     Err(err) => {
-                        if is_transient_discord_error(&err) && attempt + 1 < NOTIFY_MAX_ATTEMPTS {
-                            let delay = Duration::from_secs(1u64 << attempt.min(3));
-                            let safe_err = redact_error(&err, secret);
-                            debug!(
-                                filename = %entry.filename,
-                                attempt = attempt + 1,
-                                retry_ms = delay.as_millis() as u64,
-                                error = %safe_err,
-                                "Transient error editing status message; retrying"
-                            );
-                            tokio::time::sleep(delay).await;
-                            continue;
+                        if let Some(delay) = transient_retry_delay(&err, attempt) {
+                            if attempt + 1 < NOTIFY_MAX_ATTEMPTS {
+                                let safe_err = redact_error(&err, secret);
+                                debug!(
+                                    filename = %entry.filename,
+                                    attempt = attempt + 1,
+                                    retry_ms = delay.as_millis() as u64,
+                                    error = %safe_err,
+                                    "Transient error editing queued message; retrying"
+                                );
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
                         }
                         last_edit_err = Some(err);
                         break;
@@ -206,33 +155,32 @@ impl WatchNotifier for DiscordNotifier {
                 let safe_err = redact_error(&err, secret);
                 debug!(
                     filename = %entry.filename,
-                    channel_id = entry.channel_id,
+                    chat_id = entry.chat_id,
                     error = %safe_err,
-                    "Could not edit status message; sending follow-up message instead"
+                    "Could not edit original queued message; sending follow-up message instead"
                 );
             }
 
-            // Fallback: post a standalone confirmation message in the channel.
+            // Fallback: send a standalone follow-up message with bounded transient retries.
             for attempt in 0..NOTIFY_MAX_ATTEMPTS {
                 match self
-                    .http
-                    .create_message(channel_id)
-                    .content(&full_text)
+                    .bot
+                    .send_message(chat_id, &full_md)
+                    .parse_mode(ParseMode::MarkdownV2)
                     .await
                 {
                     Ok(_) => return,
                     Err(send_err) => {
-                        if is_transient_discord_error(&send_err)
-                            && attempt + 1 < NOTIFY_MAX_ATTEMPTS
-                        {
-                            let delay = Duration::from_secs(1u64 << attempt.min(3));
-                            tokio::time::sleep(delay).await;
-                            continue;
+                        if let Some(delay) = transient_retry_delay(&send_err, attempt) {
+                            if attempt + 1 < NOTIFY_MAX_ATTEMPTS {
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
                         }
                         let safe_send_err = redact_error(&send_err, secret);
                         warn!(
                             filename = %entry.filename,
-                            channel_id = entry.channel_id,
+                            chat_id = entry.chat_id,
                             error = %safe_send_err,
                             "Failed to deliver watch confirmation message"
                         );
@@ -250,7 +198,7 @@ pub struct WatcherManager {
     state_file: Option<PathBuf>,
     poll_interval: Duration,
     default_timeout: Duration,
-    active: Mutex<HashMap<(u64, u64), WatchEntry>>,
+    active: Mutex<HashMap<(i64, i32), WatchEntry>>,
     notifier: Arc<dyn WatchNotifier>,
     tasks: TaskTracker,
     library_scan_sem: Arc<Semaphore>,
@@ -362,7 +310,7 @@ impl WatcherManager {
     pub async fn active_watches(&self) -> Vec<WatchEntry> {
         let guard = self.active.lock().await;
         let mut items: Vec<WatchEntry> = guard.values().cloned().collect();
-        items.sort_by_key(|e| (e.queued_at_unix_secs, e.status_message_id));
+        items.sort_by_key(|e| (e.queued_at_unix_secs, e.reply_message_id));
         items
     }
 
@@ -536,7 +484,7 @@ impl WatcherManager {
         None
     }
 
-    async fn persist_locked(&self, map: &HashMap<(u64, u64), WatchEntry>) {
+    async fn persist_locked(&self, map: &HashMap<(i64, i32), WatchEntry>) {
         let Some(ref path) = self.state_file else {
             return;
         };
@@ -742,16 +690,31 @@ pub fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-/// Sanitize text placed inside Discord inline code spans (`` `...` ``) so backticks cannot break formatting.
-pub fn sanitize_discord_code(input: &str) -> String {
-    input.replace('`', "'")
-}
-
-/// Escape Discord Markdown formatting characters in dynamic metadata text.
-pub fn escape_discord_markdown(input: &str) -> String {
+/// Escape arbitrary dynamic text for Telegram `ParseMode::MarkdownV2`.
+pub fn escape_markdown_v2(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
-        if matches!(ch, '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '@') {
+        if matches!(
+            ch,
+            '\\' | '_'
+                | '*'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | '~'
+                | '`'
+                | '>'
+                | '#'
+                | '+'
+                | '-'
+                | '='
+                | '|'
+                | '{'
+                | '}'
+                | '.'
+                | '!'
+        ) {
             out.push('\\');
         }
         out.push(ch);
@@ -759,18 +722,32 @@ pub fn escape_discord_markdown(input: &str) -> String {
     out
 }
 
-pub fn format_resolution_text(resolution: &WatchResolution) -> String {
+/// Escape text appearing inside a Telegram `MarkdownV2` inline code span (`` `...` ``).
+pub fn escape_markdown_v2_code(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_resolution_markdown(resolution: &WatchResolution) -> String {
     match resolution {
         WatchResolution::PickedUp { library_match } => match library_match {
             Some(folder) => format!(
-                "✅ This book was uploaded successfully.\n📚 Appeared in library: `{}`",
-                sanitize_discord_code(folder)
+                "✅ Picked up by CWA\n📚 Appeared in library: `{}`",
+                escape_markdown_v2_code(folder)
             ),
-            None => "✅ This book was uploaded successfully.".to_string(),
+            None => "✅ Picked up by CWA".to_string(),
         },
         WatchResolution::TimedOut { timeout_secs } => {
             let human = format_duration_compact(*timeout_secs);
-            format!("⚠️ Still in ingest after {human} — check CWA logs")
+            escape_markdown_v2(&format!(
+                "⚠️ Still in ingest after {human} — check CWA logs"
+            ))
         }
     }
 }
@@ -800,18 +777,31 @@ pub fn format_duration_compact(total_secs: u64) -> String {
     parts.join(" ")
 }
 
-/// Scrub any accidental appearance of a secret token from an error or log string
-/// without allocating in the common clean case.
+/// Scrub any accidental appearance of a secret token (including URL-encoded `:` variants)
+/// from an error or log string without allocating in the common clean case.
 pub fn redact_secret<'a>(text: &'a str, secret: &str) -> Cow<'a, str> {
     if secret.is_empty() {
         return Cow::Borrowed(text);
     }
 
-    if text.contains(secret) {
+    let mut current: Cow<'a, str> = if text.contains(secret) {
         Cow::Owned(text.replace(secret, "[REDACTED]"))
     } else {
         Cow::Borrowed(text)
+    };
+
+    if secret.contains(':') && (current.contains("%3A") || current.contains("%3a")) {
+        let upper_enc = secret.replace(':', "%3A");
+        if current.contains(&upper_enc) {
+            current = Cow::Owned(current.replace(&upper_enc, "[REDACTED]"));
+        }
+        let lower_enc = secret.replace(':', "%3a");
+        if current.contains(&lower_enc) {
+            current = Cow::Owned(current.replace(&lower_enc, "[REDACTED]"));
+        }
     }
+
+    current
 }
 
 /// Format an error via `Display` and scrub any accidental appearance of `secret`.
@@ -825,15 +815,13 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    type RecordedEvent = (u64, Option<u64>, String, WatchResolution);
-
     struct RecordingNotifier {
-        events: Arc<Mutex<Vec<RecordedEvent>>>,
+        events: Arc<Mutex<Vec<(i32, String, WatchResolution)>>>,
         delay: Duration,
     }
 
     impl RecordingNotifier {
-        fn new(events: Arc<Mutex<Vec<RecordedEvent>>>) -> Self {
+        fn new(events: Arc<Mutex<Vec<(i32, String, WatchResolution)>>>) -> Self {
             Self {
                 events,
                 delay: Duration::ZERO,
@@ -848,8 +836,7 @@ mod tests {
             resolution: &'a WatchResolution,
         ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
             let events = Arc::clone(&self.events);
-            let msg_id = entry.status_message_id;
-            let orig_id = entry.original_message_id;
+            let msg_id = entry.reply_message_id;
             let fname = entry.filename.clone();
             let res = resolution.clone();
             let delay = self.delay;
@@ -857,7 +844,7 @@ mod tests {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                events.lock().await.push((msg_id, orig_id, fname, res));
+                events.lock().await.push((msg_id, fname, res));
             })
         }
     }
@@ -892,12 +879,11 @@ mod tests {
 
         mgr.register_watch(WatchEntry {
             filename: "Dune.epub".to_string(),
-            message_header: "**Dune** by Frank Herbert".to_string(),
+            message_header_md: "Queued: *Dune* by Frank Herbert".to_string(),
             search_title: Some("Dune".to_string()),
             search_author: Some("Herbert, Frank".to_string()),
-            channel_id: 100,
-            status_message_id: 1,
-            original_message_id: Some(99),
+            chat_id: 100,
+            reply_message_id: 1,
             queued_at_unix_secs: now_unix_secs(),
             timeout_secs: 10,
             file_dev: Some(meta.dev()),
@@ -924,16 +910,12 @@ mod tests {
             recorded[0],
             (
                 1,
-                Some(99),
                 "Dune.epub".to_string(),
                 WatchResolution::PickedUp {
                     library_match: Some("Frank Herbert/Dune (42)".to_string())
                 }
             )
         );
-        let msg = format_resolution_text(&recorded[0].3);
-        assert!(msg.contains("This book was uploaded successfully"));
-        assert!(msg.contains("Frank Herbert/Dune (42)"));
     }
 
     #[tokio::test]
@@ -960,12 +942,11 @@ mod tests {
         // Register first watch (msg_id = 10)
         mgr.register_watch(WatchEntry {
             filename: "Dune.epub".to_string(),
-            message_header: "**Dune**".to_string(),
+            message_header_md: "Queued: *Dune*".to_string(),
             search_title: Some("Dune".to_string()),
             search_author: None,
-            channel_id: 100,
-            status_message_id: 10,
-            original_message_id: Some(1000),
+            chat_id: 100,
+            reply_message_id: 10,
             queued_at_unix_secs: now_unix_secs(),
             timeout_secs: 10,
             file_dev: Some(meta1.dev()),
@@ -985,12 +966,11 @@ mod tests {
         // Register second watch (msg_id = 11) before watch #1 has even polled again.
         mgr.register_watch(WatchEntry {
             filename: "Dune.epub".to_string(),
-            message_header: "**Dune**".to_string(),
+            message_header_md: "Queued: *Dune*".to_string(),
             search_title: Some("Dune".to_string()),
             search_author: None,
-            channel_id: 100,
-            status_message_id: 11,
-            original_message_id: Some(1001),
+            chat_id: 100,
+            reply_message_id: 11,
             queued_at_unix_secs: now_unix_secs(),
             timeout_secs: 10,
             file_dev: Some(meta2.dev()),
@@ -1005,7 +985,7 @@ mod tests {
             assert_eq!(recorded.len(), 1);
             assert_eq!(recorded[0].0, 10);
             assert_eq!(
-                recorded[0].3,
+                recorded[0].2,
                 WatchResolution::PickedUp {
                     library_match: None
                 }
@@ -1013,7 +993,7 @@ mod tests {
         }
         let active = mgr.active_watches().await;
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].status_message_id, 11);
+        assert_eq!(active[0].reply_message_id, 11);
 
         // Now CWA picks up file #2 -> Watch #2 completes cleanly.
         std::fs::remove_file(&book_path).unwrap();
@@ -1047,12 +1027,11 @@ mod tests {
 
         mgr.register_watch(WatchEntry {
             filename: "Stuck.epub".to_string(),
-            message_header: "**Stuck**".to_string(),
+            message_header_md: "Queued: *Stuck*".to_string(),
             search_title: Some("Stuck".to_string()),
             search_author: None,
-            channel_id: 100,
-            status_message_id: 2,
-            original_message_id: Some(200),
+            chat_id: 100,
+            reply_message_id: 2,
             queued_at_unix_secs: now_unix_secs().saturating_sub(300),
             timeout_secs: 300,
             file_dev: Some(meta.dev()),
@@ -1068,12 +1047,11 @@ mod tests {
             recorded[0],
             (
                 2,
-                Some(200),
                 "Stuck.epub".to_string(),
                 WatchResolution::TimedOut { timeout_secs: 300 }
             )
         );
-        let msg = format_resolution_text(&recorded[0].3);
+        let msg = format_resolution_markdown(&recorded[0].2);
         assert!(msg.contains("Still in ingest after 5m"));
     }
 
@@ -1100,12 +1078,11 @@ mod tests {
         );
         mgr1.register_watch(WatchEntry {
             filename: "Foundation.epub".to_string(),
-            message_header: "**Foundation** by Isaac Asimov".to_string(),
+            message_header_md: "Queued: *Foundation* by Isaac Asimov".to_string(),
             search_title: Some("Foundation".to_string()),
             search_author: Some("Isaac Asimov".to_string()),
-            channel_id: 777,
-            status_message_id: 9,
-            original_message_id: Some(55),
+            chat_id: 777,
+            reply_message_id: 9,
             queued_at_unix_secs: now_unix_secs(),
             timeout_secs: 300,
             file_dev: Some(meta.dev()),
@@ -1137,7 +1114,6 @@ mod tests {
             recorded[0],
             (
                 9,
-                Some(55),
                 "Foundation.epub".to_string(),
                 WatchResolution::PickedUp {
                     library_match: None
@@ -1171,12 +1147,11 @@ mod tests {
         // File is already absent so task immediately enters in-flight `notify()`.
         mgr.register_watch(WatchEntry {
             filename: "FastPickup.epub".to_string(),
-            message_header: "**FastPickup**".to_string(),
+            message_header_md: "Queued: *FastPickup*".to_string(),
             search_title: None,
             search_author: None,
-            channel_id: 1,
-            status_message_id: 42,
-            original_message_id: Some(41),
+            chat_id: 1,
+            reply_message_id: 42,
             queued_at_unix_secs: now_unix_secs(),
             timeout_secs: 10,
             file_dev: None,
@@ -1213,26 +1188,32 @@ mod tests {
     }
 
     #[test]
-    fn redacts_secrets_without_allocating_when_clean() {
-        let secret = "MTIzNDU2Nzg5.GhIjKl.secret_token";
+    fn redacts_plain_and_url_encoded_secrets_without_allocating_when_clean() {
+        let secret = "123456789:AAH_secret_token";
 
         let clean = redact_secret("normal log line without secrets", secret);
         assert!(matches!(clean, Cow::Borrowed(_)));
         assert_eq!(clean, "normal log line without secrets");
 
         let plain = redact_secret(
-            "Authorization: Bot MTIzNDU2Nzg5.GhIjKl.secret_token",
+            "https://api.telegram.org/bot123456789:AAH_secret_token/getMe",
             secret,
         );
         assert!(!plain.contains(secret));
         assert!(plain.contains("[REDACTED]"));
+
+        let encoded = redact_secret(
+            "url=https://api.telegram.org/bot123456789%3AAAH_secret_token/file",
+            secret,
+        );
+        assert!(!encoded.contains("AAH_secret_token"));
+        assert!(encoded.contains("[REDACTED]"));
     }
 
     #[test]
-    fn formats_discord_markdown_and_durations() {
-        let escaped = escape_discord_markdown("C*++_Primer @everyone");
-        assert_eq!(escaped, r"C\*++\_Primer \@everyone");
-        assert_eq!(sanitize_discord_code("my`book.epub"), "my'book.epub");
+    fn escapes_markdown_v2_special_characters() {
+        let escaped = escape_markdown_v2("C++ Primer (5th Ed.) - Vol. 1!");
+        assert_eq!(escaped, r"C\+\+ Primer \(5th Ed\.\) \- Vol\. 1\!");
         assert_eq!(format_duration_compact(300), "5m");
         assert_eq!(format_duration_compact(3665), "1h 1m 5s");
     }
